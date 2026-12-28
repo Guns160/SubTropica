@@ -1236,8 +1236,62 @@ Poly Poly::resultant(const Poly& b, size_t var_idx) const {
     // monster case pays the CRT.  Overrides: HF_LR_RESULTANT_EXACT forces exact;
     // HF_LR_MODULAR_RESULTANT forces multimodular; HF_LR_RESULTANT_GUARD tunes the
     // threshold (default 2000 = ~45x45 terms; the int1 monsters are ~9e5).
+    // Exact low-degree algebraic resultant fast paths (FeynALL Phase 2):
+    // In linearly reducible Feynman integrals, most pairwise resultants have
+    // min(deg_x(A), deg_x(B)) == 1 or (deg_x(A) == 2 && deg_x(B) == 2).
+    // Evaluating Res_x(a1*x + a0, B(x)) = sum_{k=0}^d b_k (-a0)^k a1^(d-k)
+    // via homogenized Horner, and Res_x(deg2, deg2) via the 2x2 Bezout
+    // determinant (a2*b0 - a0*b2)^2 - (a2*b1 - a1*b2)(a1*b0 - a0*b1), avoids
+    // FLINT's Ducos PRS and multimodular CRT overhead completely while
+    // producing bit-identical exact polynomials over Q.
+    {
+        const long df = degree_in_var(var_idx);
+        const long dg = b.degree_in_var(var_idx);
+        auto res_deg1 = [&](const Poly& lin, const Poly& poly, long d, bool flip_sign) -> Poly {
+            Poly a1 = lin.coefficient_of_var(var_idx, 1);
+            Poly a0 = lin.coefficient_of_var(var_idx, 0);
+            if (fmpq_mpoly_is_zero(a0.raw(), ctx_->raw())) {
+                // Res_x(a1*x, poly) = poly(0) * a1^d
+                Poly c0 = poly.coefficient_of_var(var_idx, 0);
+                if (fmpq_mpoly_is_zero(c0.raw(), ctx_->raw())) return Poly(*ctx_);
+                Poly res = c0.mul(a1.pow(static_cast<unsigned long>(d)));
+                return (flip_sign && (d & 1)) ? res.neg() : res;
+            }
+            Poly neg_a0 = a0.neg();
+            Poly acc = poly.coefficient_of_var(var_idx, d);
+            Poly a1_pow = Poly::from_int(*ctx_, 1);
+            for (long k = d - 1; k >= 0; --k) {
+                a1_pow = a1_pow.mul(a1);
+                acc = acc.mul(neg_a0);
+                Poly ck = poly.coefficient_of_var(var_idx, k);
+                if (!fmpq_mpoly_is_zero(ck.raw(), ctx_->raw())) {
+                    acc = acc.add(ck.mul(a1_pow));
+                }
+            }
+            return (flip_sign && (d & 1)) ? acc.neg() : acc;
+        };
+        if (df == 1 && dg >= 1) {
+            return res_deg1(*this, b, dg, /*flip_sign=*/false);
+        }
+        if (dg == 1 && df >= 1) {
+            return res_deg1(b, *this, df, /*flip_sign=*/true);
+        }
+        if (df == 2 && dg == 2) {
+            Poly a2 = coefficient_of_var(var_idx, 2);
+            Poly a1 = coefficient_of_var(var_idx, 1);
+            Poly a0 = coefficient_of_var(var_idx, 0);
+            Poly b2 = b.coefficient_of_var(var_idx, 2);
+            Poly b1 = b.coefficient_of_var(var_idx, 1);
+            Poly b0 = b.coefficient_of_var(var_idx, 0);
+            Poly p0 = a2.mul(b0).sub(a0.mul(b2));
+            Poly p1 = a2.mul(b1).sub(a1.mul(b2));
+            Poly p2 = a1.mul(b0).sub(a0.mul(b1));
+            return p0.mul(p0).sub(p1.mul(p2));
+        }
+    }
     static const bool force_exact   = std::getenv("HF_LR_RESULTANT_EXACT")   != nullptr;
-    static const bool force_modular = std::getenv("HF_LR_MODULAR_RESULTANT") != nullptr;
+    static const bool force_modular = std::getenv("HF_LR_RESULTANT_MODULAR") != nullptr ||
+                                      std::getenv("HF_LR_MODULAR_RESULTANT") != nullptr;
     static const unsigned long guard = [] {
         const char* e = std::getenv("HF_LR_RESULTANT_GUARD");
         return e ? std::strtoul(e, nullptr, 10) : 2000UL;
@@ -1551,6 +1605,42 @@ std::vector<Poly> factor_bases(const Poly& p) {
     // Numeric / zero inputs produce no non-constant factors.
     if (fmpq_mpoly_is_zero(p.raw(), ctx.raw())) return out;
     if (fmpq_mpoly_is_fmpq(p.raw(), ctx.raw())) return out;
+
+    // Fast O(1) provable irreducibility guards (FeynALL Phase 2):
+    // 1) Single monomial c * prod x_v^{e_v}: irreducible bases are {x_v : e_v > 0}.
+    const slong nt = fmpq_mpoly_length(p.raw(), ctx.raw());
+    const size_t nv = ctx.vars().size();
+    if (nt == 1) {
+        std::vector<ulong> exps(nv);
+        fmpq_mpoly_get_term_exp_ui(exps.data(),
+            const_cast<fmpq_mpoly_struct*>(p.raw()), 0, ctx.raw());
+        for (size_t v = 0; v < nv; ++v) {
+            if (exps[v] > 0) {
+                Poly gen(ctx);
+                fmpq_mpoly_gen(gen.raw(), static_cast<slong>(v), ctx.raw());
+                out.push_back(std::move(gen));
+            }
+        }
+        return out;
+    }
+
+    // 2) If p has degree 1 in some variable v AND its leading coefficient in v
+    //    is a nonzero rational constant, p is provably irreducible over Q
+    //    (any factorization p = A*B forces one factor of deg 0 in v dividing lc_v(p) in Q*).
+    {
+        std::vector<slong> degs(nv);
+        fmpq_mpoly_degrees_si(degs.data(),
+            const_cast<fmpq_mpoly_struct*>(p.raw()), ctx.raw());
+        for (size_t v = 0; v < nv; ++v) {
+            if (degs[v] == 1) {
+                Poly lc = p.coefficient_of_var(v, 1);
+                if (fmpq_mpoly_is_fmpq(lc.raw(), ctx.raw())) {
+                    out.push_back(p.canonical_prop_form());
+                    return out;
+                }
+            }
+        }
+    }
 
     fmpq_mpoly_factor_t f;
     fmpq_mpoly_factor_init(f, ctx.raw());

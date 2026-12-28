@@ -157,14 +157,16 @@ std::string json_escape(const std::string& s) {
     return out;
 }
 
-bool json_bool_field(const std::string& body, const std::string& key) {
-    // Track 8.1b chunk-2b (iter-48): mirror of the c_abi.cpp anon-namespace
-    // helper; promotion to shared utility deferred to chunk-4 per iter-44
-    // plan §F.
-    std::regex re("\"" + key + "\"\\s*:\\s*(true|false)");
-    std::smatch m;
-    if (!std::regex_search(body, m, re)) return false;
-    return m[1] == "true";
+bool json_bool_field(const std::string& body, const std::string& key, bool def = false) {
+    try {
+        size_t pos = hyperflint::jsonmin::detail::find_member(body, key);
+        if (pos == std::string::npos) return def;
+        if (body.compare(pos, 4, "true") == 0) return true;
+        if (body.compare(pos, 5, "false") == 0) return false;
+        return def;
+    } catch (...) {
+        return def;
+    }
 }
 
 std::vector<std::string> autoscan_vars_single(const std::string& expr) {
@@ -594,6 +596,32 @@ std::string emit_regulator_sym_canonical(const hyperflint::RegulatorSym& r) {
     return o.str();
 }
 
+// Persistent PolyCtx pool for find_lr_orders / verify_order_is_lr so repeated
+// faces of the same diagram share an immortal PolyCtx* and reuse warm sharded
+// LrMemo entries safely with zero dangling pointers.
+std::shared_ptr<hyperflint::PolyCtx> get_or_create_lr_poly_ctx(
+    const std::vector<std::string>& all_vars) {
+    static std::mutex mu;
+    static std::unordered_map<std::string, std::shared_ptr<hyperflint::PolyCtx>> pool;
+    std::string key;
+    key.reserve(all_vars.size() * 8);
+    for (const auto& v : all_vars) {
+        key += v;
+        key += '\x1f';
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = pool.find(key);
+    if (it != pool.end()) return it->second;
+    if (pool.size() >= 16) {
+        // Evict pool only after resetting LR memos so no cached Poly holds a freed ctx.
+        hyperflint::lr_search::reset_lr_memos();
+        pool.clear();
+    }
+    auto ctx_ptr = std::make_shared<hyperflint::PolyCtx>(all_vars);
+    pool.emplace(std::move(key), ctx_ptr);
+    return ctx_ptr;
+}
+
 }  // namespace
 
 // ---------- find_lr_orders ----------
@@ -665,7 +693,9 @@ std::string find_lr_orders(const std::string& body) {
         std::vector<std::string> all_vars = xvars;
         for (const auto& cv : coeff_vars) all_vars.push_back(cv);
 
-        hyperflint::PolyCtx ctx(all_vars);
+        auto ctx_ptr = get_or_create_lr_poly_ctx(all_vars);
+        hyperflint::PolyCtx& ctx = *ctx_ptr;
+        hyperflint::lr_search::reset_lr_memos_for_ctx(ctx_ptr.get());
         std::vector<size_t> xvar_indices;
         xvar_indices.reserve(xvars.size());
         for (const auto& v : xvars) xvar_indices.push_back(ctx.index_of(v));
@@ -687,36 +717,12 @@ std::string find_lr_orders(const std::string& body) {
         }
 
         // Phase 7-vii: optional algebraic_letters flag.
-        bool allow_al = false;
-        {
-            std::regex re("\"algebraic_letters\"\\s*:\\s*(true|false)");
-            std::smatch m;
-            if (std::regex_search(body, m, re)) {
-                allow_al = (m[1] == "true");
-            }
-        }
+        bool allow_al = json_bool_field(body, "algebraic_letters", false);
 
-        // Carry-discharge (Doppio FindRoots) keep rule (2026-06-07),
-        // DEFAULT OFF: absent => false (spec 2026-06-10-carry-option-
-        // design.md 4a.1 — the 2026-06-07 WIP default-ON escaped into
-        // the v1.2.3 release with no WL sender; absent => false
-        // restores released 1.2.2.x semantics for all field-less
-        // callers).  Only active when algebraic_letters is on; an
-        // explicit "carry_discharge":true selects the carry DFS.
-        // Mirrors fr_judge exactly via the shared
-        // lr_scan::step_fr_judge primitive — see find_lr_orders.
-        bool carry_discharge = false;
-        {
-            std::regex re("\"carry_discharge\"\\s*:\\s*(true|false)");
-            std::smatch m;
-            if (std::regex_search(body, m, re)) {
-                carry_discharge = (m[1] == "true");
-            }
-        }
+        // Carry-discharge (Doppio FindRoots) keep rule (DEFAULT OFF).
+        bool carry_discharge = json_bool_field(body, "carry_discharge", false);
 
         // ScorePruneFactor (2026-06-17): optional "score_prune_factor":<num>
-        // relative branch-and-bound cutoff over the subset DP.  Absent =>
-        // +inf (no pruning); the Mma wrapper omits the field for Infinity.
         double score_prune_factor =
             std::numeric_limits<double>::infinity();
         {
@@ -727,23 +733,8 @@ std::string find_lr_orders(const std::string& body) {
                 score_prune_factor = std::atof(m[1].str().c_str());
         }
 
-        // Order-resolved singularities (2026-06-07): optional emit_sings
-        // flag.  When set, a SingCollector is threaded through the LR
-        // walk and accumulates every IRREDUCIBLE kinematic divisor (free
-        // of all integration variables, ANY degree) encountered, in the
-        // engine's canonical proportionality form.  Absent => collector
-        // is nullptr, the walk takes its byte-identical path, and the
-        // response carries no "sings" field (gate #1).  The collector
-        // observes factors BEFORE/ASIDE from the deg-2 letter cap that
-        // bounds the VERDICT; it never alters control flow or the order.
-        bool emit_sings = false;
-        {
-            std::regex re("\"emit_sings\"\\s*:\\s*(true|false)");
-            std::smatch m;
-            if (std::regex_search(body, m, re)) {
-                emit_sings = (m[1] == "true");
-            }
-        }
+        // Order-resolved singularities (2026-06-07): optional emit_sings flag.
+        bool emit_sings = json_bool_field(body, "emit_sings", false);
         hyperflint::lr_search::SingCollector sings_collector;
         hyperflint::lr_search::SingCollector* sings_ptr =
             emit_sings ? &sings_collector : nullptr;
@@ -1934,20 +1925,25 @@ std::string hyperflint_sym(const std::string& body) {
         std::unique_ptr<hyperflint::PolyCtx> ctx_holder;
         std::vector<std::string> vars;
         hyperflint::ShuffleList input;
-        // LAZY-SUM (HF_LAZY_SUM, default off): when on AND the expr parses
-        // to a top-level Plus, integrate each addend separately and sum the
-        // result tables -- the R-class parse-fusion cure. lazy_inputs holds
-        // one ShuffleList per top-level addend; empty => the single fused
-        // `input` path (historical behaviour).
+        // Parse check_divergences early via zero-regex json_min so lazy-sum
+        // can auto-enable safely whenever !check_div and the expression is
+        // large enough (>= 512 bytes) that top-level denominator fusion
+        // dominates (R-class counterterm faces). Tiny sums stay fused so they
+        // share poles in one pass; explicit HF_LAZY_SUM=1/0 always overrides.
+        const bool check_div = json_bool_field(body, "check_divergences", false);
+        std::string f_str    = json_str_field(body, "f");
+        std::string expr_str = json_str_field(body, "expr");
+
         std::vector<hyperflint::ShuffleList> lazy_inputs;
         bool lazy_sum = false;
         {
             const char* e = std::getenv("HF_LAZY_SUM");
-            lazy_sum = (e && e[0] && std::string(e) != "0");
+            if (e && e[0]) {
+                lazy_sum = (std::string(e) != "0");
+            } else {
+                lazy_sum = (!check_div) && (expr_str.size() >= 512);
+            }
         }
-
-        std::string f_str    = json_str_field(body, "f");
-        std::string expr_str = json_str_field(body, "expr");
         {
             int given = (!expr_str.empty() ? 1 : 0) + (!f_str.empty() ? 1 : 0)
                 + (hyperflint::jsonmin::json_member_present(body, "wordlist") ? 1 : 0);
@@ -2141,26 +2137,7 @@ std::string hyperflint_sym(const std::string& body) {
             }
         }
 
-        // DP.3 (divergence policy, 2026-06-03): the intended bare-request
-        // default is TRUE, but the flip is BLOCKED on HF-DIVCHECK-PARITY
-        // (the scan false-positives on generic multi-pole convergent
-        // integrands) -- see bridge/cli/main.cpp and
-        // notes/hf_divcheck_parity.md. Flip only after parity.
-        bool check_div = false;
-        {
-            std::regex re("\"check_divergences\"\\s*:\\s*(true|false)");
-            std::smatch m;
-            if (std::regex_search(body, m, re)) check_div = (m[1] == "true");
-        }
-
-        // LAZY-SUM x check_divergences guard (adversarial review 2026-06-13,
-        // fix B): the lazy split integrates each top-level addend separately,
-        // and R-class addends are INDIVIDUALLY divergent by construction
-        // (only their sum is finite). A per-addend divergence check would
-        // therefore spuriously report the whole face divergent. Refuse the
-        // combination loudly rather than mis-report. (addend_inputs.size()>1
-        // == the lazy split path fired; non-lazy is always a single input.
-        // Note lazy_inputs has already been move()d into addend_inputs.)
+        // LAZY-SUM x check_divergences guard: refuse explicit HF_LAZY_SUM=1 with check_div=true.
         if (addend_inputs.size() > 1 && check_div) {
             std::ostringstream o;
             o << "{\"op\":\"hyperflint\",\"failed\":true,\"reason\":\""
@@ -2176,23 +2153,8 @@ std::string hyperflint_sym(const std::string& body) {
             return o.str();
         }
 
-        // HF MZV-rewrite C-prep.4 (iter-27): opt-in canonical-emission
-        // writer. Default false preserves existing JSON-byte output.
-        bool canonical_emission = false;
-        {
-            std::regex re("\"canonical_emission\"\\s*:\\s*(true|false)");
-            std::smatch m;
-            if (std::regex_search(body, m, re))
-                canonical_emission = (m[1] == "true");
-        }
+        const bool canonical_emission = json_bool_field(body, "canonical_emission", false);
 
-        // DP.3 spectator projection (2026-06-03): user variables that are
-        // never integrated (free kinematic parameters) feed the
-        // divergence check's fibration-basis zero test. Built from
-        // base_vars (the user-supplied "vars" list, BEFORE atom-pool
-        // augmentation) so MZV constants / Log2 / minted letters are
-        // never projected over. Cheap: only computed when the check is
-        // armed; empty when every user var is integrated.
         std::vector<size_t> spectator_idx;
         if (check_div) {
             for (const auto& bv : base_vars) {
@@ -2213,40 +2175,62 @@ std::string hyperflint_sym(const std::string& body) {
                     ctx, addend_inputs[0], var_indices, table, introduce_al,
                     check_div, spectator_idx);
             } else {
-                // LAZY-SUM: integrate each top-level addend, then sum the
-                // result tables. Each addend is its own integration; the
-                // heavy parse/PF fusion of the denominator-disjoint addends
-                // never forms. canonicalize_regulator_sym merges same-key
-                // terms (SymCoef add) AND sorts -- byte-matching the fused
-                // path's terminal canonicalize, so the default emitter output
-                // is order-canonical, not addend-concatenation order
-                // (adversarial review 2026-06-13, fix A).
-                //
-                // LAZY-SUM risk (b), 2026-06-13: if an individual addend is
-                // not integrable in the recorded order (degree>=3 nonlinear
-                // denominator factor), hyperflint_sym throws
-                // NonlinearDenominatorUnsupported (a typed IntegrationStepFailed
-                // raised post-barrier by integration_step -- NOT a terminate;
-                // see the Phase-1 flag-and-rethrow there). It propagates to
-                // the outer handler catch below, which emits {"failed": true}
-                // -- so the sweep RECORDS the face and CONTINUES (the runner
-                // only halts on signal/crash), instead of the SIGABRT that
-                // halted v8 on ord_0_face_68. A fused-fallback that RECOVERS
-                // the face value (re-integrating the whole face fused, where
-                // the cancellation makes the denominator tractable) is the
-                // intended Phase-2 enhancement; it is NOT wired here yet
-                // because a first attempt hit a >300 GB re-integration blowup
-                // in the in-handler re-parse path that is not yet root-caused
-                // (the same fused expr integrates in ~32 MB when run lazy-off
-                // from a clean process). Tracked in
-                // notes/hf_tree_merge/PLAN_lazy_sum_and_blinding.md.
-                for (auto& ai : addend_inputs) {
-                    hyperflint::RegulatorSym oi = hyperflint::hyperflint_sym(
-                        ctx, ai, var_indices, table, introduce_al, check_div,
-                        spectator_idx);
-                    for (auto& term : oi) out.push_back(std::move(term));
+                // LAZY-SUM (auto-enabled when !check_div): integrate each
+                // top-level addend separately and canonicalize their sum.
+                // Safe fused fallback (FeynALL Phase 2): if an individual
+                // addend hits NonlinearDenominatorUnsupported (e.g. a spurious
+                // nonlinear denominator that cancels only across addends),
+                // merge addend_inputs in the ALREADY-BUILT ctx (zero re-parse)
+                // and run hyperflint_sym once on the fused ShuffleList.
+                try {
+                    for (auto& ai : addend_inputs) {
+                        hyperflint::RegulatorSym oi = hyperflint::hyperflint_sym(
+                            ctx, ai, var_indices, table, introduce_al, check_div,
+                            spectator_idx);
+                        for (auto& term : oi) out.push_back(std::move(term));
+                    }
+                    out = hyperflint::canonicalize_regulator_sym(out);
+                } catch (const hyperflint::NonlinearDenominatorUnsupported&) {
+                    out.clear();
+                    hyperflint::clear_linear_factors_cache();
+                    hyperflint::ShuffleList fused;
+                    auto shuffles_equal = [&ctx](const std::vector<hyperflint::Word>& a,
+                                                 const std::vector<hyperflint::Word>& b) -> bool {
+                        if (a.size() != b.size()) return false;
+                        const auto* c = ctx.raw();
+                        for (size_t i = 0; i < a.size(); ++i) {
+                            if (a[i].letters.size() != b[i].letters.size()) return false;
+                            for (size_t k = 0; k < a[i].letters.size(); ++k) {
+                                const auto& la = a[i].letters[k];
+                                const auto& lb = b[i].letters[k];
+                                if (!fmpq_mpoly_equal(la.num().raw(), lb.num().raw(), c) ||
+                                    !fmpq_mpoly_equal(la.den().raw(), lb.den().raw(), c))
+                                    return false;
+                            }
+                        }
+                        return true;
+                    };
+                    for (auto& ai : addend_inputs) {
+                        for (auto& entry : ai) {
+                            bool merged = false;
+                            for (auto& dst : fused) {
+                                if (shuffles_equal(dst.shuffle, entry.shuffle)) {
+                                    dst.coef = dst.coef + entry.coef;
+                                    merged = true;
+                                    break;
+                                }
+                            }
+                            if (!merged) fused.push_back(std::move(entry));
+                        }
+                    }
+                    fused.erase(
+                        std::remove_if(fused.begin(), fused.end(),
+                            [](const hyperflint::ShuffleEntry& e) { return e.coef.is_zero(); }),
+                        fused.end());
+                    out = hyperflint::hyperflint_sym(
+                        ctx, fused, var_indices, table, introduce_al,
+                        check_div, spectator_idx);
                 }
-                out = hyperflint::canonicalize_regulator_sym(out);
             }
             // Issue #52 round 4 (review S3): the computation is COMPLETE.
             // Disarm the fuse before serializing the response — the

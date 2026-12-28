@@ -52,6 +52,8 @@
 #include "hyperflint/symbols/word.hpp"
 #include "hyperflint/core/symcoef.hpp"
 
+#include "hyperflint/bridge/json_min.hpp"
+
 #include <cctype>
 #include <chrono>
 #include <climits>
@@ -67,7 +69,7 @@ namespace hf = hyperflint;
 
 namespace {
 
-// ---------- minimal JSON helpers (flat schema) ----------
+// ---------- minimal JSON helpers (zero-regex via json_min.hpp) ----------
 
 std::string json_escape(const std::string& s) {
     std::string out;
@@ -86,48 +88,32 @@ std::string json_escape(const std::string& s) {
 }
 
 std::string json_str_field(const std::string& body, const std::string& key) {
-    std::regex re("\"" + key + "\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
-    std::smatch m;
-    if (!std::regex_search(body, m, re)) return {};
-    std::string v = m[1];
-    std::string out;
-    out.reserve(v.size());
-    for (size_t i = 0; i < v.size(); ++i) {
-        if (v[i] == '\\' && i + 1 < v.size()) {
-            char nx = v[++i];
-            switch (nx) {
-                case 'n': out += '\n'; break;
-                case 't': out += '\t'; break;
-                case 'r': out += '\r'; break;
-                default:  out += nx;
-            }
-        } else {
-            out += v[i];
-        }
+    try {
+        return hyperflint::jsonmin::json_str_field(body, key);
+    } catch (...) {
+        return {};
     }
-    return out;
 }
 
 std::vector<std::string> json_str_array(const std::string& body,
                                         const std::string& key) {
-    std::regex re("\"" + key + "\"\\s*:\\s*\\[([^\\]]*)\\]");
-    std::smatch m;
-    std::vector<std::string> out;
-    if (!std::regex_search(body, m, re)) return out;
-    std::string inner = m[1];
-    std::regex re_item("\"((?:[^\"\\\\]|\\\\.)*)\"");
-    for (auto it = std::sregex_iterator(inner.begin(), inner.end(), re_item);
-         it != std::sregex_iterator(); ++it) {
-        out.push_back((*it)[1]);
+    try {
+        return hyperflint::jsonmin::json_str_array(body, key);
+    } catch (...) {
+        return {};
     }
-    return out;
 }
 
 long json_int_field(const std::string& body, const std::string& key) {
-    std::regex re("\"" + key + "\"\\s*:\\s*(-?\\d+)");
-    std::smatch m;
-    if (!std::regex_search(body, m, re)) return 0;
-    return std::stol(m[1]);
+    try {
+        size_t pos = hyperflint::jsonmin::detail::find_member(body, key);
+        if (pos == std::string::npos) return 0;
+        char* endp = nullptr;
+        long val = std::strtol(body.c_str() + pos, &endp, 10);
+        return (endp != body.c_str() + pos) ? val : 0;
+    } catch (...) {
+        return 0;
+    }
 }
 
 // ---------- Variable auto-scan ----------
@@ -3163,12 +3149,10 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (cmd == "eval-json") {
-        std::string body, line;
-        while (std::getline(std::cin, line)) body += line + "\n";
+    auto dispatch_json_body = [&](const std::string& body) -> int {
         std::string op = json_str_field(body, "op");
         if (op.empty()) {
-            std::cerr << "eval-json: missing \"op\"\n";
+            std::cout << "{\"error\":\"missing \\\"op\\\"\"}\n";
             return 1;
         }
         try {
@@ -3176,7 +3160,7 @@ int main(int argc, char** argv) {
             if (op == "discriminant")           return handle_discriminant(body);
             if (op == "find_lr_orders")         return handle_find_lr_orders(body);
             if (op == "find_lr_orders_scan")    return handle_find_lr_orders_scan(body);
-            if (op == "factor_table")          return handle_factor_table(body);
+            if (op == "factor_table")           return handle_factor_table(body);
             if (op == "add" || op == "sub" ||
                 op == "mul")                    return handle_binary(op, body);
             if (op == "neg")                    return handle_neg(body);
@@ -3247,7 +3231,7 @@ int main(int argc, char** argv) {
             if (op == "parse_expr")             return handle_parse_expr(body);
             if (op == "convert_to_hlog_reg_inf")
                 return handle_convert_to_hlog_reg_inf(body);
-            if (op == "fibration_basis")       return handle_fibration_basis(body);
+            if (op == "fibration_basis")        return handle_fibration_basis(body);
             std::cout << "{\"op\":\"" << op
                       << "\",\"error\":\"unknown op\"}\n";
             return 2;
@@ -3257,6 +3241,52 @@ int main(int argc, char** argv) {
                       << "\"}\n";
             return 2;
         }
+    };
+
+    if (cmd == "eval-json") {
+        std::string body, line;
+        while (std::getline(std::cin, line)) body += line + "\n";
+        std::string op = json_str_field(body, "op");
+        if (op.empty()) {
+            std::cerr << "eval-json: missing \"op\"\n";
+            return 1;
+        }
+        return dispatch_json_body(body);
+    }
+
+    // FeynALL Phase 2 (S2): persistent streaming NDJSON worker mode.
+    // Keeps the process, MZV reduction tables, persistent LR PolyCtx pool,
+    // and sharded LR memos warm across requests (eliminating per-counterterm
+    // OS spawn + 110 KB mzv_reductions.json parse overhead on subkernels).
+    if (cmd == "serve-ndjson") {
+        std::ios::sync_with_stdio(false);
+        std::cin.tie(nullptr);
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            size_t first = line.find_first_not_of(" \t\r\n");
+            if (first == std::string::npos) continue;
+            std::string op = json_str_field(line, "op");
+            if (op == "quit" || op == "shutdown") {
+                std::cout << "{\"op\":\"quit\",\"ok\":true}\n";
+                std::cout.flush();
+                break;
+            }
+            if (op == "ping") {
+                std::cout << "{\"op\":\"ping\",\"ok\":true,\"hf_version\":\""
+#ifdef HF_VERSION_STRING
+                          << HF_VERSION_STRING
+#else
+                          << "unknown"
+#endif
+                          << "\"}\n";
+                std::cout.flush();
+                continue;
+            }
+            dispatch_json_body(line);
+            std::cout.flush();
+            if (mi_collect) mi_collect(/*force=*/0);
+        }
+        return 0;
     }
 
     // Pretty-print compat with Phase 0:  hyperflint factor <expr>

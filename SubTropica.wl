@@ -10054,7 +10054,7 @@ projString,preambleString,dummyDepString
 
 	messageFunction["Poly launched, I will wait for at most ", maxTime, " seconds"];
 	startTime = AbsoluteTime[];
-	mac2ExitStatus = Run[$PolymakeCommand <> " --script " <> scriptFile];
+	mac2ExitStatus = Run["\"" <> stResolvePolymakeCommand[] <> "\" --script \"" <> scriptFile <> "\""];
 	Print["polymake exit status:", mac2ExitStatus];
 	Quiet[DeleteFile[scriptFile]];
 	If[Not[FileExistsQ[outputFile]], Print["couldn't find output file"]; Return[$Failed]];
@@ -10170,12 +10170,152 @@ STtropicalDataBuildScript[polyOriginalNames_, varsOriginalNames_, tag_String] :=
    Builds one polymake script per cache-miss integrand, then runs them all as
    shell background jobs in one RunProcess[bash] call (true concurrency, reliable
    blocking; WaitForProcess does not block in wolframscript mode). *)
+(* FeynALL Phase 2 (S4): Resolve polymake executable, honoring FeynALL's
+   persistent warm polymake daemon client shim if configured via
+   $STPolymakeDaemonCmd or FEYNALL_POLYMAKE_CLIENT env var. *)
+If[!ValueQ[$STPolymakeDaemonCmd], $STPolymakeDaemonCmd = ""];
+stResolvePolymakeCommand[] := Module[{envCmd},
+    If[StringQ[$STPolymakeDaemonCmd] && $STPolymakeDaemonCmd =!= "" &&
+       FileExistsQ[$STPolymakeDaemonCmd],
+        Return[$STPolymakeDaemonCmd]];
+    envCmd = Environment["FEYNALL_POLYMAKE_CLIENT"];
+    If[StringQ[envCmd] && envCmd =!= "" && FileExistsQ[envCmd],
+        Return[envCmd]];
+    $PolymakeCommand
+];
+
+(* FeynALL Phase 2 (S4): Projective Newton polytope affine-isomorphism.
+   For homogeneous Symanzik products P(x_1, ..., x_E) of total degree D,
+   setting gauge x_g -> 1 is a unimodular coordinate projection onto the
+   hyperplane sum_e m_e = D. Given tropical data for one base gauge g0,
+   all remaining gauges g are derived exactly in < 1 ms via:
+     facets/equations: (b, a) -> (b + a_g * D, -a_g at g0, a_e - a_g at e != g0,g)
+     vertices:         (1, m) -> (1, D - Sum[m] at g0, m_e at e != g0,g)
+   Returns True and populates $STTropicalDataCache for all gauges iff verified
+   homogeneous with identical dehomogenized factor sets; else returns False
+   so the normal polymake path runs unchanged. *)
+Clear[stTryProjectiveGaugeReuse];
+stTryProjectiveGaugeReuse[toCompute_List, vb_:False] := Module[
+    {nItems, allVars, gVars, Dtot, basePoly, baseVars, baseG, baseRules,
+     baseMonoms, ok = True, polyCheck, varsI, gI, restoredBase, restoredI,
+     degList, minDeg, maxDeg, baseData, projData, transformRow, transformVert,
+     baseIdxMap, targetPos},
+    nItems = Length[toCompute];
+    If[nItems < 2, Return[False]];
+    allVars = Union @@ toCompute[[All, 2]];
+    If[Length[allVars] < 2, Return[False]];
+
+    (* Verify every item drops exactly one distinct variable from allVars. *)
+    gVars = Table[Complement[allVars, toCompute[[k, 2]]], {k, nItems}];
+    If[!AllTrue[gVars, Length[#] === 1 &], Return[False]];
+    gVars = Flatten[gVars];
+    If[Length[DeleteDuplicates[gVars]] =!= nItems, Return[False]];
+
+    (* Compute total degree D from the first item's polynomial in its variables. *)
+    basePoly = Expand[toCompute[[1, 1]]];
+    baseVars = toCompute[[1, 2]];
+    baseG    = gVars[[1]];
+    If[!PolynomialQ[basePoly, baseVars], Return[False]];
+    baseRules = CoefficientRules[basePoly, baseVars];
+    If[baseRules === {}, Return[False]];
+    Dtot = Max[Total /@ baseRules[[All, 1]]];
+    If[!IntegerQ[Dtot] || Dtot <= 0, Return[False]];
+
+    (* Reconstruct homogeneous support from item 1 and verify exact match on all items. *)
+    restoredBase = Sort[
+        Map[Function[exps,
+            Module[{mSum = Total[exps], assoc},
+                assoc = AssociationThread[baseVars -> exps];
+                assoc[baseG] = Dtot - mSum;
+                Table[assoc[v], {v, allVars}]
+            ]], baseRules[[All, 1]]]
+    ];
+    If[Min[Flatten[restoredBase]] < 0, Return[False]];
+
+    Do[
+        polyCheck = Expand[toCompute[[k, 1]]];
+        varsI     = toCompute[[k, 2]];
+        gI        = gVars[[k]];
+        If[!PolynomialQ[polyCheck, varsI], ok = False; Break[]];
+        Module[{rulesI = CoefficientRules[polyCheck, varsI]},
+            If[Length[rulesI] =!= Length[baseRules], ok = False; Break[]];
+            degList = Total /@ rulesI[[All, 1]];
+            If[Max[degList] > Dtot, ok = False; Break[]];
+            restoredI = Sort[
+                Map[Function[exps,
+                    Module[{mSum = Total[exps], assoc},
+                        assoc = AssociationThread[varsI -> exps];
+                        assoc[gI] = Dtot - mSum;
+                        Table[assoc[v], {v, allVars}]
+                    ]], rulesI[[All, 1]]]
+            ];
+            If[restoredI =!= restoredBase, ok = False; Break[]];
+        ];
+    , {k, 2, nItems}];
+    If[!ok, Return[False]];
+
+    (* Compute ONLY gauge 1 via polymake (or cache), then project to gauges 2..nItems! *)
+    baseData = Lookup[$STTropicalDataCache, toCompute[[1, 3]], Missing["NotFound"]];
+    If[MissingQ[baseData],
+        baseData = STtropicalDataOLD[toCompute[[1, 1]], baseVars, STtropicalDataMaxTime, !vb];
+        If[baseData === $Failed || !AssociationQ[baseData], Return[False]];
+        $STTropicalDataCache[toCompute[[1, 3]]] = baseData;
+    ];
+
+    baseIdxMap = AssociationThread[baseVars -> Range[Length[baseVars]]];
+    Do[
+        varsI = toCompute[[k, 2]];
+        gI    = gVars[[k]];
+        Module[{posGI = baseIdxMap[gI], facetsBase, vertsBase, eqsBase,
+                facetsProj, vertsProj, eqsProj, raysProj},
+            facetsBase = baseData["facets"];
+            vertsBase  = baseData["vertices"];
+            eqsBase    = baseData["equations"];
+            transformRow[row_List] := Module[{b = row[[1]], a = row[[2 ;;]], ag},
+                ag = a[[posGI]];
+                Prepend[
+                    Table[
+                        If[v === baseG, -ag, a[[baseIdxMap[v]]] - ag],
+                        {v, varsI}
+                    ],
+                    b + ag * Dtot
+                ]
+            ];
+            transformVert[row_List] := Module[{m = row[[2 ;;]], m0},
+                m0 = Dtot - Total[m];
+                Prepend[
+                    Table[
+                        If[v === baseG, m0, m[[baseIdxMap[v]]]],
+                        {v, varsI}
+                    ],
+                    row[[1]]
+                ]
+            ];
+            facetsProj = transformRow /@ facetsBase;
+            vertsProj  = transformVert /@ vertsBase;
+            eqsProj    = If[ListQ[eqsBase] && Length[eqsBase] > 0 && ListQ[eqsBase[[1]]],
+                            transformRow /@ eqsBase, eqsBase];
+            raysProj   = -facetsProj[[All, 2 ;;]];
+            $STTropicalDataCache[toCompute[[k, 3]]] = <|
+                "equations" -> eqsProj,
+                "rays"      -> raysProj,
+                "facets"    -> facetsProj,
+                "vertices"  -> vertsProj
+            |>;
+        ];
+    , {k, 2, nItems}];
+    If[vb, Print["  [OPT] Projective gauge isomorphism: 1 polymake call -> ",
+                 nItems, " gauges (D=", Dtot, ", saved ", nItems - 1, " spawns)."]];
+    True
+];
+
 Clear[STTropicalDataPrecompute];
 STTropicalDataPrecompute[allIntegrands_, vb_:False] := Module[
     {i, pref, integrand, xvars, coeffs, mons, pols, polsNoCoeffs,
-     cacheKey, toCompute, scripts, shellCmd, workDir, data, cones, rays},
+     cacheKey, toCompute, scripts, shellCmd, workDir, data, cones, rays, polyCmd},
 
     workDir = Directory[];
+    polyCmd = stResolvePolymakeCommand[];
 
     (* step 1: identify cache misses *)
     toCompute = {};
@@ -10197,6 +10337,14 @@ STTropicalDataPrecompute[allIntegrands_, vb_:False] := Module[
         Return[];
     ];
 
+    (* FeynALL Phase 2 (S4): Try exact projective affine-isomorphism first
+       (1 polymake call projected unimodularly to all E gauges in <1 ms). *)
+    If[Length[toCompute] >= 2 &&
+       Environment["ST_DISABLE_PROJECTIVE_GAUGE"] =!= "1" &&
+       TrueQ[Quiet @ Check[stTryProjectiveGaugeReuse[toCompute, vb], False]],
+        Return[];
+    ];
+
     If[vb, Print["  [OPT] Tropical data: building ", Length[toCompute],
                  " polymake script(s) and launching concurrently..."]];
 
@@ -10209,41 +10357,50 @@ STTropicalDataPrecompute[allIntegrands_, vb_:False] := Module[
         ]
     , {i, Length[toCompute]}];
 
-    (* step 3: launch polymake jobs in batches capped by PolymakeConcurrencyFraction.
-       maxJobs = floor(fraction * $ProcessorCount), minimum 1.
-        use StartProcess instead of RunProcess so that on Mathematica
-       Abort[] we can kill the bash process and all its polymake children cleanly. *)
+    (* step 3: launch polymake jobs. Fix native Windows (/bin/bash absent) and
+       use adaptive polling (10 ms -> 100 ms) instead of 200 ms fixed Pause. *)
     With[{maxJobs = Max[1, Floor[$PolymakeConcurrencyFraction * $ProcessorCount]],
           nScripts = Length[scripts]},
         If[vb, Print["  [OPT] Tropical data: launching ", nScripts,
                      " polymake job(s) in batches of ", maxJobs,
                      " (", $PolymakeConcurrencyFraction * 100, "% of ", $ProcessorCount, " cores)."]];
-        Do[
-            With[{batch = scripts[[bStart ;; Min[bStart + maxJobs - 1, nScripts]]]},
-                shellCmd = StringJoin[
-                    Table["\"" <> $PolymakeCommand <> "\" --script \"" <> batch[[j, 2]] <> "\" &\n",
-                          {j, Length[batch]}]
-                ] <> "wait\n";
-                $STPolymakeProcess = StartProcess[{"/bin/bash", "-c", shellCmd},
-                                                  ProcessDirectory -> workDir];
-                CheckAbort[
-                    (* Poll until the batch finishes ; reliable in notebook and wolframscript *)
-                    While[ProcessStatus[$STPolymakeProcess] === "Running", Pause[0.2]];
-                    ,
-                    (* Abort handler: kill all polymake children, then the bash wrapper *)
-                    With[{pid = ToString[ProcessInformation[$STPolymakeProcess, "ProcessID"]]},
-                        RunProcess[{"/bin/bash", "-c",
-                            "pkill -TERM -P " <> pid <> "; kill -TERM " <> pid}];
-                        Pause[0.5];
+        If[$OperatingSystem === "Windows",
+            (* Native Windows: run polymake/daemon shim directly without /bin/bash. *)
+            Do[
+                RunProcess[{polyCmd, "--script", scripts[[j, 2]]},
+                           ProcessDirectory -> workDir];
+            , {j, nScripts}];
+        ,
+            Do[
+                With[{batch = scripts[[bStart ;; Min[bStart + maxJobs - 1, nScripts]]]},
+                    shellCmd = StringJoin[
+                        Table["\"" <> polyCmd <> "\" --script \"" <> batch[[j, 2]] <> "\" &\n",
+                              {j, Length[batch]}]
+                    ] <> "wait\n";
+                    $STPolymakeProcess = StartProcess[{"/bin/bash", "-c", shellCmd},
+                                                      ProcessDirectory -> workDir];
+                    CheckAbort[
+                        Module[{pollDt = 0.01},
+                            While[ProcessStatus[$STPolymakeProcess] === "Running",
+                                Pause[pollDt];
+                                pollDt = Min[0.1, pollDt * 1.5];
+                            ];
+                        ];
+                        ,
+                        With[{pid = ToString[ProcessInformation[$STPolymakeProcess, "ProcessID"]]},
+                            RunProcess[{"/bin/bash", "-c",
+                                "pkill -TERM -P " <> pid <> "; kill -TERM " <> pid}];
+                            Pause[0.2];
+                        ];
+                        KillProcess[$STPolymakeProcess];
+                        $STPolymakeProcess = None;
+                        Abort[]
                     ];
                     KillProcess[$STPolymakeProcess];
                     $STPolymakeProcess = None;
-                    Abort[]
                 ];
-                KillProcess[$STPolymakeProcess];  (* reap the finished bash process *)
-                $STPolymakeProcess = None;
-            ];
-        , {bStart, 1, nScripts, maxJobs}];
+            , {bStart, 1, nScripts, maxJobs}];
+        ];
     ];
 
     (* step 4: parse outputs and populate cache; clean up temp files *)
@@ -13508,6 +13665,49 @@ stHFFactoredRationalIntegral[integrand_, v_] := Module[
     Sum[(Binomial[p, k]/(q - 1 - k)) b^k pp^(p - k)
             / (e^(p + 1) c^(q - 1 - k)), {k, 0, p}]];
 
+(* FeynALL Phase 2 (S2): Persistent per-kernel `hyperflint serve-ndjson` worker.
+   Eliminates per-counterterm OS process launch and 110 KB mzv_reductions.json
+   re-parsing on subkernels ($KernelID > 0) while preserving warm LR memos and
+   MZV tables. Opt-out via $STHyperFlintUsePersistentServer = False or
+   HF_DISABLE_PERSISTENT_SERVER=1. *)
+If[!ValueQ[$STHyperFlintUsePersistentServer], $STHyperFlintUsePersistentServer = True];
+If[!ValueQ[$stHFPersistentProc], $stHFPersistentProc = None];
+If[!ValueQ[$stHFPersistentKey], $stHFPersistentKey = None];
+
+stHyperFlintStopPersistent[] := (
+    If[$stHFPersistentProc =!= None,
+        Quiet @ Check[WriteLine[$stHFPersistentProc, "{\"op\":\"quit\"}"], Null];
+        Quiet @ KillProcess[$stHFPersistentProc];
+        $stHFPersistentProc = None;
+        $stHFPersistentKey = None;
+    ];
+);
+
+stHyperFlintCallPersistent[requestJSON_String, envAssoc_Association] := Module[
+    {key, lineReq, respLine},
+    key = {$STHyperFlintPath, envAssoc};
+    If[$stHFPersistentProc === None ||
+       $stHFPersistentKey =!= key ||
+       Quiet[ProcessStatus[$stHFPersistentProc]] =!= "Running",
+        stHyperFlintStopPersistent[];
+        $stHFPersistentProc = Quiet @ Check[
+            StartProcess[{$STHyperFlintPath, "serve-ndjson"},
+                         ProcessEnvironment -> envAssoc],
+            $Failed];
+        If[$stHFPersistentProc === $Failed,
+            $stHFPersistentProc = None;
+            Return[$Failed]];
+        $stHFPersistentKey = key;
+    ];
+    lineReq = StringReplace[requestJSON, {"\r\n" -> " ", "\n" -> " ", "\r" -> " "}];
+    Quiet @ Check[WriteLine[$stHFPersistentProc, lineReq], Return[$Failed]];
+    respLine = Quiet @ Check[ReadLine[$stHFPersistentProc], EndOfFile];
+    If[!StringQ[respLine] || respLine === EndOfFile || StringTrim[respLine] === "",
+        stHyperFlintStopPersistent[];
+        Return[$Failed]];
+    respLine
+];
+
 stHyperFlintCore[integrand_, vars_List, opts:OptionsPattern[]] := Module[
     {requestJSON, procResult, stdout, stderr, exitCode, resp, resultList,
      terms, badKey, translatedTerms, mmaExpr, useLibLink, respStr,
@@ -13615,30 +13815,17 @@ stHyperFlintCore[integrand_, vars_List, opts:OptionsPattern[]] := Module[
                 IntegerString[$stHFDumpCounter, 10, 5] <> ".json"}], requestJSON, "Text"]]];
 
     If[useLibLink,
-        (* LibraryLink path (Phase \[Gamma].2).  Synchronous, in-process.  If
-           the handler throws, we get either a JSON `"error"` field
-           (exception caught inside the C++ wrapper) or LIBRARY_FUNCTION_ERROR
-           (which LibraryFunction surfaces as a failed evaluation). *)
+        (* LibraryLink path (Phase \[Gamma].2).  Synchronous, in-process. *)
         respStr = Quiet @ Check[$STHFLibHyperFlintSym[requestJSON], $Failed];
         If[respStr === $Failed || !StringQ[respStr],
             Message[STHyperFlint::hffailed,
                 "LibraryLink call returned " <> ToString[respStr]];
             Return[$Failed]];
         resp = Quiet @ Check[ImportString[respStr, "RawJSON"], $Failed],
-        (* CLI path. *)
-        (* v1.1.8.10 operational lever: in a Parallelize subkernel,
-           pin OMP to 1 thread so each subkernel's HF call peaks at
-           ~970 MB instead of 2.5 GB. Master kernel keeps full
-           $STHyperFlintThreads. *)
-        procResult = RunProcess[
-            {$STHyperFlintPath, "eval-json"},
-            All,
-            requestJSON,
-            ProcessEnvironment -> <|
-                (* PATH + msolve + euler passthrough: ProcessEnvironment REPLACES
-                   the child env (minimal PATH lacking /opt/homebrew/bin), which
-                   hid msolve from the chi-drop path and broke EulerFilter->True
-                   on the subkernel CLI transport.  See stHFCliBaseEnv[]. *)
+        (* CLI path: prefer persistent serve-ndjson worker (S2), falling back
+           cleanly to one-shot eval-json RunProcess if disabled or unavailable. *)
+        Module[{cliEnv, usePersist, persLine},
+            cliEnv = <|
                 Sequence @@ stHFCliBaseEnv[],
                 "OMP_NUM_THREADS" -> Which[
                     TrueQ[$KernelID > 0], "1",
@@ -13649,84 +13836,64 @@ stHyperFlintCore[integrand_, vars_List, opts:OptionsPattern[]] := Module[
                     {Except[_String] -> ""}],
                 "HF_NARROW_CTX" -> Replace[Environment["HF_NARROW_CTX"],
                     {Except[_String] -> ""}],
-                (* Forward the basis-ctx (slim MZV ctx) opt-in flag for the
-                   same R26 C2 reason as HF_NARROW_CTX below: ProcessEnvironment
-                   -> <|...|> REPLACES the subprocess env, so without explicit
-                   propagation the parent's HF_USE_BASIS_CTX=1 is stripped and
-                   the slim-ctx path in handlers.cpp / periods.cpp /
-                   mzv_expansion.cpp never fires on the CLI subkernel transport. *)
                 "HF_USE_BASIS_CTX" -> Replace[Environment["HF_USE_BASIS_CTX"],
                     {Except[_String] -> ""}],
-                (* Period-tuples (2026-06-05): forward the representation
-                   flag and the progress heartbeat for the same R26 C2
-                   reason -- ProcessEnvironment REPLACES the subprocess
-                   env, so without explicit propagation HF_PERIOD_TUPLES
-                   would be silently stripped on the CLI transport. *)
                 "HF_PERIOD_TUPLES" -> Replace[Environment["HF_PERIOD_TUPLES"],
                     {Except[_String] -> ""}],
                 "HF_PROGRESS" -> Replace[Environment["HF_PROGRESS"],
                     {Except[_String] -> ""}],
-                (* FactoredRat factor-peel (2026-06-04): forward for the
-                   same ProcessEnvironment-REPLACES reason; without this
-                   the parent's HF_FR_MAT_PEEL=1 is silently stripped on
-                   the CLI transport and the peel lever never engages in
-                   pipeline runs. *)
                 "HF_FR_MAT_PEEL" -> Replace[Environment["HF_FR_MAT_PEEL"],
                     {Except[_String] -> ""}],
-                (* Lazy-sum / Lever 1 (2026-06-13): forward for the same
-                   ProcessEnvironment-REPLACES reason -- without this the
-                   parent's HF_LAZY_SUM=1 is silently stripped on the CLI
-                   transport and the R-class parse-fusion cure (integrate
-                   top-level addends separately; ~10^3-10^5x on
-                   denominator-disjoint counterterm faces) never engages.
-                   Default-off (empty string passes through as unset). *)
+                (* FeynALL Phase 2 (S3): unset lets handlers.cpp auto-enable
+                   HF_LAZY_SUM on R-class multi-addend faces (>=512 B, !check_div);
+                   explicit "1" or "0" always overrides. *)
                 "HF_LAZY_SUM" -> Replace[Environment["HF_LAZY_SUM"],
                     {Except[_String] -> ""}],
-                (* R26 C2 -- ProcessEnvironment -> <|...|> REPLACES the
-                   subprocess env entirely; without this propagation the
-                   parent's HF_PARSE_TOLERANT=1 is stripped and the new
-                   tolerance branches in mzv_reduce.cpp / periods.cpp /
-                   integration_step.cpp's OMP iter-body try/catches are
-                   permanently dead code on the CLI subkernel path
-                   (which is the dominant transport for $KernelID>0
-                   subkernels via STBenchmark / Parallel calls). *)
                 "HF_PARSE_TOLERANT" -> Replace[Environment["HF_PARSE_TOLERANT"],
                     {Except[_String] -> ""}],
                 "HF_MAX_THREADS_PER_CALL" -> Replace[
                     Environment["HF_MAX_THREADS_PER_CALL"],
                     {Except[_String] -> ""}],
-                (* Issue #52 round 4: arm the integration memory fuse in
-                   the CLI child.  The Block-scoped $STMemoryBudget (the
-                   "MemoryBudget" option, pushed to subkernels) wins;
-                   Automatic falls through to the parent env for the
-                   shell-set workflow.  CForm, not ToString: InputForm's
-                   1.5*^4 is read by strtod as 1.5 (the round-3 trap).
-                   ProcessEnvironment REPLACES the child env, so without
-                   this entry the fuse could never arm where the memory
-                   blowups actually run (the subkernel CLI children). *)
                 "HF_MEM_BUDGET_MB" -> Which[
                     NumericQ[$STMemoryBudget],
                         ToString[CForm[N[$STMemoryBudget]]],
                     True, Replace[
                         Environment["HF_MEM_BUDGET_MB"],
-                        {Except[_String] -> ""}]]|>];
+                        {Except[_String] -> ""}]]|>;
 
-        If[!AssociationQ[procResult],
-            Message[STHyperFlint::hffailed, "RunProcess returned " <> ToString[procResult]];
-            Return[$Failed]];
-        exitCode = Lookup[procResult, "ExitCode", -1];
-        stdout   = Lookup[procResult, "StandardOutput", ""];
-        stderr   = Lookup[procResult, "StandardError", ""];
-        If[exitCode =!= 0,
-            Message[STHyperFlint::hffailed, "exit " <> ToString[exitCode] <>
-                stHFDecodeExitCode[exitCode] <>
-                If[StringLength[stderr] > 0, ": " <> stHFTailTake[stderr, 400], ""]];
-            Return[$Failed]];
+            usePersist = TrueQ[$STHyperFlintUsePersistentServer] &&
+                         Environment["HF_DISABLE_PERSISTENT_SERVER"] =!= "1";
+            persLine = If[usePersist,
+                stHyperFlintCallPersistent[requestJSON, cliEnv],
+                $Failed];
 
-        (* HF prints one JSON line on stdout; ignore any leading progress. *)
-        resp = Quiet @ Check[
-            ImportString[Last[StringSplit[StringTrim[stdout], "\n"]], "RawJSON"],
-            $Failed]];
+            If[StringQ[persLine],
+                stdout = persLine;
+                resp = Quiet @ Check[ImportString[StringTrim[persLine], "RawJSON"], $Failed];
+            ,
+                procResult = RunProcess[
+                    {$STHyperFlintPath, "eval-json"},
+                    All,
+                    requestJSON,
+                    ProcessEnvironment -> cliEnv];
+
+                If[!AssociationQ[procResult],
+                    Message[STHyperFlint::hffailed, "RunProcess returned " <> ToString[procResult]];
+                    Return[$Failed]];
+                exitCode = Lookup[procResult, "ExitCode", -1];
+                stdout   = Lookup[procResult, "StandardOutput", ""];
+                stderr   = Lookup[procResult, "StandardError", ""];
+                If[exitCode =!= 0,
+                    Message[STHyperFlint::hffailed, "exit " <> ToString[exitCode] <>
+                        stHFDecodeExitCode[exitCode] <>
+                        If[StringLength[stderr] > 0, ": " <> stHFTailTake[stderr, 400], ""]];
+                    Return[$Failed]];
+
+                resp = Quiet @ Check[
+                    ImportString[Last[StringSplit[StringTrim[stdout], "\n"]], "RawJSON"],
+                    $Failed];
+            ];
+        ]];
 
     If[resp === $Failed || !AssociationQ[resp],
         Message[STHyperFlint::badjson,

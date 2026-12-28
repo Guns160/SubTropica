@@ -2347,6 +2347,23 @@ $InfExpansionCache = <||>;
 $SeriesExpansionCache = <||>;
 
 $NonlinearFactorsCache = <||>;
+$PositiveRealQCache = <||>;
+
+(* FeynALL Phase 2 (S6): Fast rational zero & letter simplification guards.
+   Avoids full Mathematica Simplify[] inside inner Hlog/symbol loops when the
+   expression is purely rational (no Sqrt, fractional powers, or algebraic
+   letters Wm/Wp/Root), falling back to Simplify[] only on algebraic extensions. *)
+hyFastZeroQ[0] := True;
+hyFastZeroQ[expr_] := If[
+    FreeQ[expr, Sqrt | Power[_, _Rational] | _Wm | _Wp | _Root],
+    Expand[Together[expr]] === 0,
+    Simplify[expr] === 0
+];
+hyFastSimplifyLetter[expr_] := If[
+    FreeQ[expr, Sqrt | Power[_, _Rational] | _Wm | _Wp | _Root],
+    Cancel[Together[expr]],
+    Simplify[expr]
+];
 
 
 ForgetAllMemo[] := (
@@ -2354,7 +2371,8 @@ ForgetAllMemo[] := (
   $PartialFractionsCache = <||>; $PoleDegreeCache = <||>;
   $LinearFactorsCache = <||>; $ReglimWordCache = <||>;
   $RegzeroWordCache = <||>; $ZeroExpansionCache = <||>;
-  $InfExpansionCache = <||>; $SeriesExpansionCache = <||>; $NonlinearFactorsCache = <||>;)
+  $InfExpansionCache = <||>; $SeriesExpansionCache = <||>;
+  $NonlinearFactorsCache = <||>; $PositiveRealQCache = <||>;)
 
 ForgetExpansions[] := ($ZeroExpansionCache = <||>; $InfExpansionCache = <||>; $SeriesExpansionCache = <||>;)
 
@@ -3799,7 +3817,12 @@ HlogAsMpl[z_, word_List] := Module[
 
 (*Convert ZeroInfPeriod in MPLs:*)
 
-PositiveRealQ[x_] := TrueQ[Simplify[Im[x] == 0]] && TrueQ[Simplify[Re[x] > 0]]
+PositiveRealQ[x_] := Lookup[$PositiveRealQCache, x,
+    $PositiveRealQCache[x] = Which[
+        NumberQ[x] && Element[x, Reals], x > 0,
+        True, TrueQ[Simplify[Im[x] == 0]] && TrueQ[Simplify[Re[x] > 0]]
+    ]
+]
 
 (* issue #50 Fix 3: derived evaluation of the equal-magnitude opposite-sign
    {+-a} boundary-period family (the class refused since the v1.2.9 guard).
@@ -4138,7 +4161,7 @@ DiffHlog[arg_, word_List, var_] := Module[
   (*Contributions from differences of neighboring letters*)
   Do[
     f = word[[i]] - word[[i + 1]];
-    If[Simplify[f] =!= 0,
+    If[!hyFastZeroQ[f],
       result += D[Log[f], var] * (
         Hlog[arg, Delete[word, i + 1]] - Hlog[arg, Delete[word, i]]
       )
@@ -5907,20 +5930,18 @@ Do[
 (*Compute the symbol letter from dropping letter i*)
 f=1;
 (*First letter contribution:(z-w1) when i=1 and z!=infinity*)
-If[var=!=Infinity&&i===1,simplified=Simplify[var-word[[1]]];
-If[simplified===0,Print["Error: ill-defined Hlog with z = w1: ",expr];
+If[var=!=Infinity&&i===1,
+If[hyFastZeroQ[var-word[[1]]],Print["Error: ill-defined Hlog with z = w1: ",expr];
 Return[{{expr,{}}}]];
 f=f*(var-word[[1]])];
 (*Last letter contribution:1/wn if wn!=0*)
 If[i===Length[word]&&word[[i]]=!=0,f=f/word[[i]]];
 (*Contribution from (wi-w_{i-1}) when i>1*)
-If[i>1,simplified=Simplify[word[[i]]-word[[i-1]]];
-If[simplified=!=0,f=f*(word[[i]]-word[[i-1]])]];
+If[i>1,If[!hyFastZeroQ[word[[i]]-word[[i-1]]],f=f*(word[[i]]-word[[i-1]])]];
 (*Contribution from 1/(wi-w_{i+1}) when i<n*)
-If[i<Length[word],simplified=Simplify[word[[i]]-word[[i+1]]];
-If[simplified=!=0,f=f/(word[[i]]-word[[i+1]])]];
+If[i<Length[word],If[!hyFastZeroQ[word[[i]]-word[[i+1]]],f=f/(word[[i]]-word[[i+1]])]];
 (*Simplify the letter*)
-f=Simplify[f];
+f=hyFastSimplifyLetter[f];
 (*Skip if letter is trivial (\[PlusMinus]1)*)
 If[f===1||f===-1,Continue[]];
 (*Get symbol of reduced Hlog (with letter i deleted)*)

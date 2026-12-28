@@ -163,6 +163,10 @@ std::vector<Poly> dedup_proportional(const std::vector<Poly>& polys);
 // st_fubini_lr directly (lr_scan) must call it once per request to
 // bound memo memory.  Opt-outs: HF_LR_STEP_MEMO=0 / HF_LR_FACTOR_MEMO=0.
 void reset_lr_memos();
+// FeynALL Phase 2: bind memo lifetime to a caller-owned persistent PolyCtx
+// (e.g. cached shared_ptr<PolyCtx> in handlers.cpp) so repeated faces of the
+// same diagram reuse warm step & factor memos safely with zero dangling refs.
+void reset_lr_memos_for_ctx(const PolyCtx* persistent_ctx);
 
 // Shared admissibility test for the LR DP and the factor-table builder
 // (spec docs/superpowers/specs/2026-06-11-stfactorpredictor-design.md):

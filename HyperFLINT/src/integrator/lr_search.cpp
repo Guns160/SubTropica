@@ -4,14 +4,19 @@
 #include "hyperflint/integrator/lr_search.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
+#include <mutex>
 #include <set>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -19,7 +24,12 @@
 #include <utility>
 #include <vector>
 
+#ifdef HF_HAVE_OPENMP
+#include <omp.h>
+#endif
+
 #include "hyperflint/algebra/euler_filter.hpp"
+#include "hyperflint/algebra/poly_struct_hash.hpp"
 #include "hyperflint/integrator/lr_scan.hpp"  // carry-discharge step_fr_judge
 
 namespace hyperflint {
@@ -27,23 +37,60 @@ namespace lr_search {
 
 namespace {
 
+// 128-bit structural hash over FLINT's canonical fmpq_mpoly_t (zero to_string()).
+struct PolyHash128 {
+    uint64_t h1;
+    uint64_t h2;
+    bool operator==(const PolyHash128& o) const noexcept {
+        return h1 == o.h1 && h2 == o.h2;
+    }
+};
+
+struct PolyHash128Hasher {
+    size_t operator()(const PolyHash128& k) const noexcept {
+        return static_cast<size_t>(k.h1 ^ (k.h2 * 0x9e3779b97f4a7c15ULL));
+    }
+};
+
+inline PolyHash128 hash_poly_struct(const Poly& p) {
+    auto [h1, h2] = poly_struct_hash_seed();
+    poly_struct_hash_raw(h1, h2, p);
+    return {h1, h2};
+}
+
+inline PolyHash128 hash_step_key(size_t var_idx, const std::vector<Poly>& polys) {
+    auto [h1, h2] = poly_struct_hash_seed();
+    poly_struct_hash_mix(h1, h2, static_cast<uint64_t>(var_idx));
+    poly_struct_hash_mix(h1, h2, static_cast<uint64_t>(polys.size()));
+    for (const auto& p : polys) {
+        poly_struct_hash_mix(h1, h2, 0xfeedfacecafebeefULL);
+        poly_struct_hash_raw(h1, h2, p);
+    }
+    return {h1, h2};
+}
+
+inline bool poly_raw_equal(const Poly& a, const Poly& b) {
+    return fmpq_mpoly_equal(a.raw(), b.raw(), a.ctx().raw()) != 0;
+}
+
+inline bool poly_vec_equal(const std::vector<Poly>& a, const std::vector<Poly>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (!poly_raw_equal(a[i], b[i])) return false;
+    }
+    return true;
+}
+
 // HF_LR_TRACE (docs/env_flags.md, Track-doppio-port section): stderr
-// profiling of the find_lr_orders DP.  Level 1 = per-size summaries +
-// global wall accumulators (resultant / discriminant / leading-coeff /
-// factor / dedup) + the 10 slowest st_fubini_lr calls; level 2 adds one
-// line per step call.  Diagnostic only — no effect on results.  The DP
-// is single-threaded (handler calls it synchronously), so plain
-// namespace-level state is safe.
+// profiling of the find_lr_orders DP.
 struct LrTrace {
     int level = 0;          // 0 = off
     double t_lc = 0, t_disc = 0, t_res = 0, t_factor = 0, t_dedup = 0;
     long n_res = 0, n_factor = 0, n_steps = 0;
     size_t max_res_terms = 0;       // largest pre-factor resultant
-    // top-10 slowest step calls: (wall_s, subset bits, pivot, in, out)
     struct SlowCall { double wall; uint64_t bits; size_t pivot;
                       size_t n_in, n_out; };
     std::vector<SlowCall> slow;
-    // context for the step call currently executing (set by the DP loop)
     uint64_t cur_bits = 0;
     size_t cur_pivot = 0;
 
@@ -63,24 +110,117 @@ double now_s() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-// Deficiency-3 cure (2026-06-06, notes/hf_lr_search_deficiencies.md):
-// the DP's inputs are massively self-similar — Standard-closure faces
-// carry O(100) near-identical groups, and the same (poly set, pivot)
-// step and the same resultant/discriminant factorizations recur across
-// subsets, pivots, and groups.  Two value-preserving memo layers:
-//   step memo:   (pivot | input poly strings) -> full st_fubini_lr output
-//   factor memo: poly string -> factor bases
-// Both are pure caches (results byte-identical to the uncached path),
-// reset at every find_lr_orders / find_lr_orders_scan entry so memory
-// stays bounded per request.  Opt-out: HF_LR_STEP_MEMO=0 /
-// HF_LR_FACTOR_MEMO=0 (docs/env_flags.md).  Single-threaded by the
-// same argument as LrTrace.
+// Thread-safe 16-shard structural-hash memo (FeynALL Phase 2):
+// Replaces std::string to_string() keys with 128-bit FLINT structural hashes
+// plus exact fmpq_mpoly_equal verification (zero string formatting, zero
+// collision risk), safe under OpenMP layer-k parallelism, and safely reusable
+// across faces sharing an immortal persistent PolyCtx.
 struct LrMemo {
+    static constexpr size_t kShards = 16;
+    static constexpr size_t kMaxStepEntries = 32768;
+    static constexpr size_t kMaxFactorEntries = 65536;
+
+    struct StepEntry {
+        size_t var_idx;
+        std::vector<Poly> inputs;
+        std::vector<Poly> outputs;
+    };
+    struct FactorEntry {
+        Poly input;
+        std::vector<Poly> bases;
+    };
+    struct Shard {
+        mutable std::shared_mutex mu;
+        std::unordered_map<PolyHash128, std::vector<StepEntry>, PolyHash128Hasher> step;
+        std::unordered_map<PolyHash128, std::vector<FactorEntry>, PolyHash128Hasher> factors;
+    };
+
     bool step_on = true;
     bool factor_on = true;
-    std::unordered_map<std::string, std::vector<Poly>> step;
-    std::unordered_map<std::string, std::vector<Poly>> factors;
-    long step_hit = 0, step_miss = 0, fac_hit = 0, fac_miss = 0;
+    const PolyCtx* persistent_owner_ctx = nullptr;
+    std::array<Shard, kShards> shards;
+    std::atomic<long> step_hit{0};
+    std::atomic<long> step_miss{0};
+    std::atomic<long> fac_hit{0};
+    std::atomic<long> fac_miss{0};
+    std::atomic<size_t> step_count{0};
+    std::atomic<size_t> fac_count{0};
+
+    void clear_all() {
+        for (auto& s : shards) {
+            std::unique_lock<std::shared_mutex> lk(s.mu);
+            s.step.clear();
+            s.factors.clear();
+        }
+        step_hit.store(0, std::memory_order_relaxed);
+        step_miss.store(0, std::memory_order_relaxed);
+        fac_hit.store(0, std::memory_order_relaxed);
+        fac_miss.store(0, std::memory_order_relaxed);
+        step_count.store(0, std::memory_order_relaxed);
+        fac_count.store(0, std::memory_order_relaxed);
+    }
+
+    static size_t shard_idx(const PolyHash128& h) noexcept {
+        return static_cast<size_t>(h.h1 ^ h.h2) & (kShards - 1);
+    }
+
+    bool lookup_step(const PolyHash128& key, size_t var_idx,
+                     const std::vector<Poly>& polys,
+                     std::vector<Poly>& out) {
+        auto& s = shards[shard_idx(key)];
+        std::shared_lock<std::shared_mutex> lk(s.mu);
+        auto it = s.step.find(key);
+        if (it == s.step.end()) return false;
+        for (const auto& e : it->second) {
+            if (e.var_idx == var_idx && poly_vec_equal(e.inputs, polys)) {
+                out = e.outputs;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void store_step(const PolyHash128& key, size_t var_idx,
+                    const std::vector<Poly>& polys,
+                    const std::vector<Poly>& out) {
+        if (step_count.load(std::memory_order_relaxed) >= kMaxStepEntries) return;
+        auto& s = shards[shard_idx(key)];
+        std::unique_lock<std::shared_mutex> lk(s.mu);
+        auto& vec = s.step[key];
+        for (const auto& e : vec) {
+            if (e.var_idx == var_idx && poly_vec_equal(e.inputs, polys)) return;
+        }
+        vec.push_back(StepEntry{var_idx, polys, out});
+        step_count.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    bool lookup_factor(const PolyHash128& key, const Poly& p,
+                       std::vector<Poly>& out) {
+        auto& s = shards[shard_idx(key)];
+        std::shared_lock<std::shared_mutex> lk(s.mu);
+        auto it = s.factors.find(key);
+        if (it == s.factors.end()) return false;
+        for (const auto& e : it->second) {
+            if (poly_raw_equal(e.input, p)) {
+                out = e.bases;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void store_factor(const PolyHash128& key, const Poly& p,
+                      std::vector<Poly> bases) {
+        if (fac_count.load(std::memory_order_relaxed) >= kMaxFactorEntries) return;
+        auto& s = shards[shard_idx(key)];
+        std::unique_lock<std::shared_mutex> lk(s.mu);
+        auto& vec = s.factors[key];
+        for (const auto& e : vec) {
+            if (poly_raw_equal(e.input, p)) return;
+        }
+        vec.push_back(FactorEntry{p, std::move(bases)});
+        fac_count.fetch_add(1, std::memory_order_relaxed);
+    }
 };
 LrMemo g_lr_memo;
 
@@ -212,13 +352,24 @@ void SingCollector::observe(const Poly& b) {
 
 std::vector<Poly> dedup_proportional(const std::vector<Poly>& polys) {
     std::vector<Poly> out;
-    std::unordered_set<std::string> seen;
+    out.reserve(polys.size());
+    std::unordered_map<PolyHash128, std::vector<Poly>, PolyHash128Hasher> seen;
+    seen.reserve(polys.size());
     for (const auto& p : polys) {
         const auto* ctx = p.ctx().raw();
         if (fmpq_mpoly_is_zero(p.raw(), ctx)) continue;
         if (fmpq_mpoly_is_fmpq(p.raw(), ctx)) continue;
-        std::string key = p.canonical_prop_form().to_string();
-        if (seen.insert(key).second) out.push_back(p);
+        Poly c = p.canonical_prop_form();
+        PolyHash128 key = hash_poly_struct(c);
+        auto& bucket = seen[key];
+        bool dup = false;
+        for (const auto& ex : bucket) {
+            if (poly_raw_equal(ex, c)) { dup = true; break; }
+        }
+        if (!dup) {
+            bucket.push_back(std::move(c));
+            out.push_back(p);
+        }
     }
     return out;
 }
@@ -228,40 +379,69 @@ std::vector<Poly> intersect_proportional(
     if (lists.empty()) return {};
     if (lists.size() == 1) return dedup_proportional(lists[0]);
 
-    // Canonical-form sets per input list.
-    std::vector<std::unordered_set<std::string>> canon_sets;
-    canon_sets.reserve(lists.size());
-    for (const auto& list : lists) {
-        std::unordered_set<std::string> s;
+    using CanonMap = std::unordered_map<PolyHash128, std::vector<Poly>, PolyHash128Hasher>;
+    auto build_set = [](const std::vector<Poly>& list) -> CanonMap {
+        CanonMap m;
+        m.reserve(list.size());
         for (const auto& p : list) {
             const auto* ctx = p.ctx().raw();
             if (fmpq_mpoly_is_zero(p.raw(), ctx)) continue;
             if (fmpq_mpoly_is_fmpq(p.raw(), ctx)) continue;
-            s.insert(p.canonical_prop_form().to_string());
+            Poly c = p.canonical_prop_form();
+            PolyHash128 key = hash_poly_struct(c);
+            auto& bucket = m[key];
+            bool dup = false;
+            for (const auto& ex : bucket) {
+                if (poly_raw_equal(ex, c)) { dup = true; break; }
+            }
+            if (!dup) bucket.push_back(std::move(c));
         }
-        canon_sets.push_back(std::move(s));
-    }
-
-    // Intersect all canonical-form sets.
-    std::unordered_set<std::string> common = canon_sets[0];
-    for (size_t i = 1; i < canon_sets.size(); ++i) {
-        std::unordered_set<std::string> next;
-        for (const auto& key : common) {
-            if (canon_sets[i].count(key)) next.insert(key);
+        return m;
+    };
+    auto contains = [](const CanonMap& m, const PolyHash128& key, const Poly& c) -> bool {
+        auto it = m.find(key);
+        if (it == m.end()) return false;
+        for (const auto& ex : it->second) {
+            if (poly_raw_equal(ex, c)) return true;
         }
-        common = std::move(next);
-        if (common.empty()) return {};
-    }
+        return false;
+    };
 
-    // Representative from the first list.
+    // Build canonical maps for lists[1..k-1] and filter lists[0] directly
+    // (preserving lists[0] representative order with zero string formatting).
+    std::vector<CanonMap> other_sets;
+    other_sets.reserve(lists.size() - 1);
+    for (size_t i = 1; i < lists.size(); ++i) {
+        CanonMap cm = build_set(lists[i]);
+        if (cm.empty()) return {};
+        other_sets.push_back(std::move(cm));
+    }
+    // Check smallest other sets first to fail fast on non-common letters.
+    std::sort(other_sets.begin(), other_sets.end(),
+              [](const CanonMap& a, const CanonMap& b) { return a.size() < b.size(); });
+
     std::vector<Poly> out;
-    std::unordered_set<std::string> used;
+    out.reserve(lists[0].size());
+    CanonMap used;
+    used.reserve(lists[0].size());
     for (const auto& p : lists[0]) {
         const auto* ctx = p.ctx().raw();
         if (fmpq_mpoly_is_zero(p.raw(), ctx)) continue;
         if (fmpq_mpoly_is_fmpq(p.raw(), ctx)) continue;
-        std::string key = p.canonical_prop_form().to_string();
-        if (common.count(key) && used.insert(key).second) {
+        Poly c = p.canonical_prop_form();
+        PolyHash128 key = hash_poly_struct(c);
+        bool in_all = true;
+        for (const auto& s : other_sets) {
+            if (!contains(s, key, c)) { in_all = false; break; }
+        }
+        if (!in_all) continue;
+        auto& bucket = used[key];
+        bool dup = false;
+        for (const auto& ex : bucket) {
+            if (poly_raw_equal(ex, c)) { dup = true; break; }
+        }
+        if (!dup) {
+            bucket.push_back(std::move(c));
             out.push_back(p);
         }
     }
@@ -315,56 +495,50 @@ std::vector<Poly> st_fubini_lr(const std::vector<Poly>& polys, size_t var_idx,
     const bool tron = tr.level > 0;
     const double t_call0 = tron ? now_s() : 0.0;
 
-    // Step memo lookup (deficiency-3 cure; see LrMemo).
-    std::string step_key;
+    // Step memo lookup (sharded 128-bit structural hash; thread-safe).
+    PolyHash128 step_key{0, 0};
     if (g_lr_memo.step_on) {
-        step_key.reserve(polys.size() * 32 + 16);
-        step_key += std::to_string(var_idx);
-        for (const auto& p : polys) {
-            step_key += '|';
-            step_key += p.to_string();
-        }
-        auto it = g_lr_memo.step.find(step_key);
-        if (it != g_lr_memo.step.end()) {
-            ++g_lr_memo.step_hit;
-            // On a step-memo hit the factor loop is skipped, so observe
-            // the cached step output here.  `out` already holds the
-            // irreducible factor bases of this step (post-factor,
-            // post-dedup), so this is the same multiset the miss path
-            // would feed the collector --- collection is independent of
-            // memo state.  Cheap: at most |out| observe() calls, only
-            // when collecting (sings != nullptr).
+        step_key = hash_step_key(var_idx, polys);
+        std::vector<Poly> cached_out;
+        if (g_lr_memo.lookup_step(step_key, var_idx, polys, cached_out)) {
+            g_lr_memo.step_hit.fetch_add(1, std::memory_order_relaxed);
             if (sings != nullptr) {
-                for (const auto& b : it->second) sings->observe(b);
+                for (const auto& b : cached_out) sings->observe(b);
             }
-            return it->second;
+            return cached_out;
         }
-        ++g_lr_memo.step_miss;
+        g_lr_memo.step_miss.fetch_add(1, std::memory_order_relaxed);
     }
 
-    std::vector<Poly> temp;
-    temp.reserve(polys.size() * (polys.size() + 1) / 2 + polys.size() * 2);
+    const size_t N = polys.size();
+    std::vector<long> poly_degs(N, -1);
+    std::vector<uint8_t> is_mon_in_var(N, 0);
 
-    // Per-poly: leading coefficient + discriminant (when deg >= 1).
-    for (const auto& f : polys) {
+    std::vector<Poly> temp;
+    temp.reserve(N * (N + 1) / 2 + N * 2);
+
+    // Per-poly: leading coefficient + discriminant (when deg >= 2) + constant term.
+    for (size_t i = 0; i < N; ++i) {
+        const Poly& f = polys[i];
         if (fmpq_mpoly_is_zero(f.raw(), ctx)) continue;
         if (fmpq_mpoly_is_fmpq(f.raw(), ctx)) continue;
         const long n = f.degree_in_var(var_idx);
+        poly_degs[i] = n;
         if (n < 0) continue;
+        const size_t f_nt = f.n_terms();
         // Leading coefficient in var_idx (returns a Poly free of var_idx).
         if (n >= 0) {
             const double t0 = tron ? now_s() : 0.0;
             Poly lc = f.coefficient_of_var(var_idx, n);
             if (tron) tr.t_lc += now_s() - t0;
+            // Exact O(1) test: f == lc * x^n iff every term has exp(x) == n.
+            if (n >= 1 && lc.n_terms() == f_nt) {
+                is_mon_in_var[i] = 1;
+            }
             if (!fmpq_mpoly_is_zero(lc.raw(), ctx)) temp.push_back(std::move(lc));
         }
-        if (n >= 1) {
-            // Operand-size trace (HF_LR_TRACE>=1) + budget guard
-            // (2026-06-20): a discriminant is Res(f, f') and can be the
-            // uninterruptible monster.  Print the input n_terms so a
-            // threshold can be picked, then SKIP-BY-THROWING if the
-            // operand exceeds the budget so the op is never started.
-            const size_t f_nt = f.n_terms();
+        // Discriminant: trivial (=1) for n==1 and 0 for monomials lc*x^n (n>=2).
+        if (n >= 2 && !is_mon_in_var[i]) {
             if (tron) std::fprintf(stderr,
                 "[lrtrace] disc operand n_terms=%zu (pivot=%zu deg=%ld)\n",
                 f_nt, var_idx, n);
@@ -376,11 +550,7 @@ std::vector<Poly> st_fubini_lr(const std::vector<Poly>& polys, size_t var_idx,
                     f_nt, max_operand_terms);
                 throw LrBudgetExceeded(buf);
             }
-            // Issue #52 round 6: predicted-COST fuse (the operand guard
-            // above cannot see a small high-degree polynomial whose
-            // subresultant chain is a monster).  A linear f (n == 1) has a
-            // trivial discriminant.
-            if ((max_pred > 0.0 || tron) && n >= 2) {
+            if (max_pred > 0.0 || tron) {
                 const double lp = log_predicted_disc_cost(f, n);
                 if (tron) std::fprintf(stderr,
                     "[lrtrace]   disc predicted log-cost=%.1f (cap %.1f)\n",
@@ -407,16 +577,8 @@ std::vector<Poly> st_fubini_lr(const std::vector<Poly>& polys, size_t var_idx,
             }
             if (!fmpq_mpoly_is_zero(d.raw(), ctx)) temp.push_back(std::move(d));
         }
-        // Constant term f|_{var=0} = coefficient_of_var(var_idx, 0).  This is
-        // the s[{0,f}] piece of Brown's polynomial reduction (HyperInt
-        // cgSingleReduction*), the singularity at the var=0 endpoint of the
-        // [0,infinity) integration.  Omitting it under-approximates the
-        // Landau set and yields FALSE-POSITIVE LR orders: a downstream
-        // resultant against this term can be the only source of a
-        // degree>=2 obstruction in a later integration variable (it is the
-        // leading coeff only for n==0, which the n>=0 block above already
-        // covers, so guard on n>=1 to avoid double-counting).
-        if (n >= 1) {
+        // Constant term f|_{var=0} = coefficient_of_var(var_idx, 0) (skip if lc*x^n).
+        if (n >= 1 && !is_mon_in_var[i]) {
             const double t0 = tron ? now_s() : 0.0;
             Poly ct = f.coefficient_of_var(var_idx, 0);
             if (tron) tr.t_lc += now_s() - t0;
@@ -427,24 +589,17 @@ std::vector<Poly> st_fubini_lr(const std::vector<Poly>& polys, size_t var_idx,
     }
 
     // Pairwise: resultant when both polys have degree >= 1 in var_idx.
-    const size_t N = polys.size();
+    // Exact skip: if fi = a * x^m (is_mon_in_var[i]), Res_x(a*x^m, g) = a^deg(g)*g(0)^m
+    // whose irreducible factors are already in temp (from lc(fi) and ct(fj)).
     for (size_t i = 0; i < N; ++i) {
+        const long di = poly_degs[i];
+        if (di < 1 || is_mon_in_var[i]) continue;
         const Poly& fi = polys[i];
-        if (fmpq_mpoly_is_zero(fi.raw(), ctx)) continue;
-        if (fi.degree_in_var(var_idx) < 1) continue;
+        const size_t fi_nt = fi.n_terms();
         for (size_t j = i + 1; j < N; ++j) {
+            const long dj = poly_degs[j];
+            if (dj < 1 || is_mon_in_var[j]) continue;
             const Poly& fj = polys[j];
-            if (fmpq_mpoly_is_zero(fj.raw(), ctx)) continue;
-            if (fj.degree_in_var(var_idx) < 1) continue;
-            // Operand-size trace (HF_LR_TRACE>=1) + budget guard
-            // (2026-06-20): the resultant is the FFT poly-mul that
-            // dominates the wedge.  Cost scales with the operand sizes,
-            // so guard on their PRODUCT (computed in a 128-bit
-            // accumulator so the multiply cannot overflow for any
-            // realistic term count).  Print both inputs + the product so
-            // a threshold can be chosen, then skip-by-throwing if over
-            // budget BEFORE the op is started.
-            const size_t fi_nt = fi.n_terms();
             const size_t fj_nt = fj.n_terms();
             const unsigned __int128 prod =
                 static_cast<unsigned __int128>(fi_nt) *
@@ -468,8 +623,6 @@ std::vector<Poly> st_fubini_lr(const std::vector<Poly>& polys, size_t var_idx,
             }
             // Issue #52 round 6: predicted-COST fuse for the resultant.
             if (max_pred > 0.0 || tron) {
-                const long di = fi.degree_in_var(var_idx);
-                const long dj = fj.degree_in_var(var_idx);
                 const double lp = log_predicted_res_cost(fi, fj, di, dj);
                 if (tron) std::fprintf(stderr,
                     "[lrtrace]   res predicted log-cost=%.1f (cap %.1f)\n",
@@ -500,20 +653,12 @@ std::vector<Poly> st_fubini_lr(const std::vector<Poly>& polys, size_t var_idx,
         }
     }
 
-    // Factor each temp entry, flatten factor bases.  The factor memo
-    // collapses recurring resultants/discriminants (the same algebraic
-    // objects recur across subsets, pivots, and near-identical groups).
+    // Factor each temp entry, flatten factor bases (using sharded 128-bit memo).
     std::vector<Poly> factored;
     factored.reserve(temp.size() * 2);
     for (const auto& p : temp) {
         if (fmpq_mpoly_is_zero(p.raw(), ctx)) continue;
         if (fmpq_mpoly_is_fmpq(p.raw(), ctx)) continue;
-        // Operand-size trace (HF_LR_TRACE>=1) + budget guard (2026-06-20):
-        // fmpq_mpoly_factor on a huge resultant/discriminant is itself an
-        // uninterruptible op.  Guard on the factor INPUT size BEFORE the
-        // op (covering both the memo-hit-miss and memo-off paths below;
-        // bailing on an oversized poly is correct regardless of memo
-        // state).  Print the input n_terms for threshold selection.
         const size_t p_nt = p.n_terms();
         if (tron) std::fprintf(stderr,
             "[lrtrace] factor operand n_terms=%zu\n", p_nt);
@@ -526,19 +671,20 @@ std::vector<Poly> st_fubini_lr(const std::vector<Poly>& polys, size_t var_idx,
             throw LrBudgetExceeded(buf);
         }
         if (g_lr_memo.factor_on) {
-            std::string fkey = p.to_string();
-            auto it = g_lr_memo.factors.find(fkey);
-            if (it != g_lr_memo.factors.end()) {
-                ++g_lr_memo.fac_hit;
-                for (const auto& b : it->second) factored.push_back(b);
+            Poly canon_p = p.canonical_prop_form();
+            PolyHash128 fkey = hash_poly_struct(canon_p);
+            std::vector<Poly> cached_bases;
+            if (g_lr_memo.lookup_factor(fkey, canon_p, cached_bases)) {
+                g_lr_memo.fac_hit.fetch_add(1, std::memory_order_relaxed);
+                for (auto& b : cached_bases) factored.push_back(std::move(b));
                 continue;
             }
-            ++g_lr_memo.fac_miss;
+            g_lr_memo.fac_miss.fetch_add(1, std::memory_order_relaxed);
             const double t0 = tron ? now_s() : 0.0;
-            auto bases = factor_bases(p);
+            auto bases = factor_bases(canon_p);
             if (tron) { tr.t_factor += now_s() - t0; ++tr.n_factor; }
             for (const auto& b : bases) factored.push_back(b);
-            g_lr_memo.factors.emplace(std::move(fkey), std::move(bases));
+            g_lr_memo.store_factor(fkey, canon_p, std::move(bases));
         } else {
             const double t0 = tron ? now_s() : 0.0;
             auto bases = factor_bases(p);
@@ -549,13 +695,6 @@ std::vector<Poly> st_fubini_lr(const std::vector<Poly>& polys, size_t var_idx,
 
     const double t_d0 = tron ? now_s() : 0.0;
     std::vector<Poly> out = dedup_proportional(factored);
-    // Per-face kinematic-divisor collection (order-resolved sings).
-    // Observe the step's deduped factor-base set: every irreducible
-    // factor that is free of all integration variables is recorded.
-    // `out` is the SAME object the step memo stores and the memo-hit
-    // path observes, so collection is identical whether or not the step
-    // is served from cache.  observe() itself filters non-kinematic /
-    // numeric factors, so this loop is a no-op for integrand letters.
     if (sings != nullptr) {
         for (const auto& b : out) sings->observe(b);
     }
@@ -572,14 +711,29 @@ std::vector<Poly> st_fubini_lr(const std::vector<Poly>& polys, size_t var_idx,
                 polys.size(), out.size(), wall);
         }
     }
-    if (g_lr_memo.step_on) g_lr_memo.step.emplace(std::move(step_key), out);
+    if (g_lr_memo.step_on) g_lr_memo.store_step(step_key, var_idx, polys, out);
     return out;
 }
 
 void reset_lr_memos() {
-    g_lr_memo = LrMemo{};
+    g_lr_memo.clear_all();
+    g_lr_memo.persistent_owner_ctx = nullptr;
     g_lr_memo.step_on   = !env_flag_off("HF_LR_STEP_MEMO");
     g_lr_memo.factor_on = !env_flag_off("HF_LR_FACTOR_MEMO");
+}
+
+void reset_lr_memos_for_ctx(const PolyCtx* persistent_ctx) {
+    g_lr_memo.step_on   = !env_flag_off("HF_LR_STEP_MEMO");
+    g_lr_memo.factor_on = !env_flag_off("HF_LR_FACTOR_MEMO");
+    const bool persist_on = !env_flag_off("HF_LR_PERSIST_MEMO");
+    if (persist_on && persistent_ctx != nullptr &&
+        persistent_ctx == g_lr_memo.persistent_owner_ctx &&
+        g_lr_memo.step_count.load(std::memory_order_relaxed) < LrMemo::kMaxStepEntries &&
+        g_lr_memo.fac_count.load(std::memory_order_relaxed) < LrMemo::kMaxFactorEntries) {
+        return;  // Keep warm cross-face memos alive safely under persistent PolyCtx!
+    }
+    g_lr_memo.clear_all();
+    g_lr_memo.persistent_owner_ctx = persist_on ? persistent_ctx : nullptr;
 }
 
 void reset_lr_trace() { g_lr_trace = LrTrace{}; }
@@ -915,14 +1069,21 @@ LrResult find_lr_orders(
         && std::strcmp(euler_env, "0") != 0;
     std::vector<ChiFilterCache> chi_caches(euler_filter_on ? G : 0);
 
-    // Per-request memo lifetime (bounded memory; captures all
-    // within-face duplication across subsets, pivots, groups).
-    reset_lr_memos();
+    // Per-request memo lifetime: if the caller explicitly bound an immortal
+    // persistent PolyCtx via reset_lr_memos_for_ctx (e.g. handlers.cpp),
+    // preserve warm cross-face memos; otherwise clear to avoid dangling ctx.
+    {
+        const PolyCtx* caller_ctx = nullptr;
+        for (const auto& gvec : group_polys) {
+            if (!gvec.empty()) { caller_ctx = &gvec[0].ctx(); break; }
+        }
+        if (caller_ctx == nullptr || caller_ctx != g_lr_memo.persistent_owner_ctx) {
+            reset_lr_memos();
+        }
+    }
     if (euler_filter_on) reset_chi_filter_stats();
 
-    // HF_LR_TRACE diagnostic profiling (docs/env_flags.md).  Reset the
-    // accumulators on every entry so repeated calls in one process
-    // (LibraryLink transport) profile independently.
+    // HF_LR_TRACE diagnostic profiling (docs/env_flags.md).
     {
         const char* tr_env = std::getenv("HF_LR_TRACE");
         g_lr_trace = LrTrace{};
@@ -935,20 +1096,7 @@ LrResult find_lr_orders(
         }
     }
 
-    // Budget safety net (2026-06-20): reset the process-global budget
-    // from the environment on every entry, mirroring how HF_LR_TRACE is
-    // read just above.  Both limits default to 0 = UNLIMITED, so an
-    // unset environment makes every downstream check a no-op (the
-    // verdict path stays byte-identical).  The steady_clock deadline
-    // starts here, after the (cheap) setup but before the DP work.
     reset_lr_budget();
-    // Issue #52 round 6: the carry-discharge tier is exhaustive by design
-    // (prune disabled, full set_table, its DFS reads every subset), and a
-    // kinematic-divisor collection (sings != nullptr) must see every path
-    // or its divisor list is silently incomplete; so the path-skipping fuse
-    // is OFF for both unless the user set HF_LR_MAX_STEP_COST explicitly
-    // (an explicit cap wins: a wedging carry search can still be fused).
-    // The time budget still applies.
     if ((do_carry || sings != nullptr) &&
         std::getenv("HF_LR_MAX_STEP_COST") == nullptr) {
         g_lr_budget.max_step_cost = 0.0;
@@ -964,37 +1112,50 @@ LrResult find_lr_orders(
 
     const double INF = std::numeric_limits<double>::infinity();
 
+    // Hoist HF_LR_MAX_DEG once outside the inner loops.
+    long max_deg_global = allow_algebraic_letters ? 2L : 1L;
+    {
+        const char* env = std::getenv("HF_LR_MAX_DEG");
+        if (env && allow_algebraic_letters) max_deg_global = std::atol(env);
+    }
+
     // Seed: set[g][{}] = group_polys[g] for every g, orders[{}] = ({}, 0).
     set_table[0] = group_polys;
     orders_table[0] = LrResult{{}, 0.0, {}};
 
-    // Score-based branch-and-bound (ScorePruneFactor).  A subset whose
-    // best-order score exceeded score_prune_factor * the best score at its
-    // size is recorded here; it is never used as a parent, so its (most
-    // expensive) next-size reductions are never computed.  Inactive when
-    // score_prune_factor is +inf (the default).
-    // Issue #52 round 6: subsets left without any surviving parent path by
-    // the predicted-cost fuse (unreachable, like a score-pruned subset), and
-    // the number of individual parent paths skipped.  Either non-empty makes
-    // the verdict incomplete (search_complete == false).
     std::unordered_set<uint64_t> size_skipped;
     size_t skipped_paths = 0;
     std::unordered_set<uint64_t> score_pruned;
     const bool prune_on =
         score_prune_factor < INF && score_prune_factor > 0.0 && !do_carry;
+    const bool omp_allowed = !env_flag_off("HF_LR_OPENMP");
+
+    // Pre-computed per-subset outcome for deterministic serial commit after
+    // each parallel layer-size sweep.
+    struct SubsetOutcome {
+        uint64_t bits = 0;
+        bool pruned = false;
+        bool unreachable = false;
+        bool has_set = false;
+        size_t local_skipped_paths = 0;
+        std::vector<std::vector<Poly>> set_for_bits;
+        LrResult best{{}, std::numeric_limits<double>::infinity(), {}};
+    };
 
     // DP over subset size.
     for (size_t size = 1; size <= n; ++size) {
         auto subsets = subsets_of_size(n, size);
-        bool any_live_at_size = false;  // any non-NOLR order at this size
-        for (uint64_t bits : subsets) {
-            // Budget time deadline (2026-06-20): the per-subset BETWEEN-
-            // ops checkpoint.  No-op unless HF_LR_TIME_BUDGET_S is a
-            // finite positive value (g_lr_budget.time_on).
+        bool any_live_at_size = false;
+        // Exact dead-layer optimization (FeynALL Phase 2):
+        // At size == n (full bitmask), set_table[full] is NEVER read by Step B
+        // or by the carry DFS (which only reads subsets of size 0..n-1). Only
+        // sings != nullptr needs final-step kinematic divisors.
+        const bool need_step_a = (size < n) || (sings != nullptr);
+        const size_t n_sub = subsets.size();
+
+        auto eval_subset = [&](uint64_t bits, SubsetOutcome& out) {
+            out.bits = bits;
             g_lr_budget.check_time("find_lr_orders DP subset loop");
-            // ScorePruneFactor: if EVERY parent of this subset was pruned,
-            // it is unreachable via a surviving order — skip its (most
-            // expensive) Step A reduction entirely, and propagate the prune.
             if (prune_on) {
                 bool any_live_parent = false;
                 for (size_t bit = 0; bit < n; ++bit) {
@@ -1005,122 +1166,73 @@ LrResult find_lr_orders(
                     }
                 }
                 if (!any_live_parent) {
-                    score_pruned.insert(bits);
-                    continue;
+                    out.pruned = true;
+                    return;
                 }
             }
-            // Step A: for each group g, build preSTable (one list per
-            // pivot bit v ∈ bits), then intersect.
-            std::vector<std::vector<Poly>> set_for_bits(G);
-            bool subset_unreachable = false;  // issue #52 round 6
-            for (size_t g = 0; g < G; ++g) {
-                std::vector<std::vector<Poly>> preTable;
-                preTable.reserve(size);
-                for (size_t bit = 0; bit < n; ++bit) {
-                    if (!(bits & (1ull << bit))) continue;
-                    const uint64_t prev_bits = bits ^ (1ull << bit);
-                    // ScorePruneFactor: a score-pruned parent contributes no
-                    // pivot path (do not extend the expensive branch).
-                    if (prune_on && score_pruned.count(prev_bits)) continue;
-                    // Issue #52 round 6: an unreachable parent contributes
-                    // no path either.
-                    if (size_skipped.count(prev_bits)) continue;
-                    auto it = set_table.find(prev_bits);
-                    if (it == set_table.end()) {
-                        // Parent subset was dropped by memory pruning or
-                        // never computed — fatal in single-group MVP (but a
-                        // benign skip once score pruning is active).
-                        if (prune_on) continue;
-                        throw std::runtime_error(
-                            "find_lr_orders: missing parent subset state");
-                    }
-                    const auto& prev_polys = it->second[g];
-                    if (g_lr_trace.level > 0) {
-                        g_lr_trace.cur_bits = bits;
-                        g_lr_trace.cur_pivot = xvar_indices[bit];
-                    }
-                    // Issue #52 round 6: a path whose reduction the
-                    // predicted-cost fuse refuses is SKIPPED, not fatal.
-                    // The intersection over the surviving paths is a
-                    // superset of the true letter set, so Step B below can
-                    // only reject more, never accept more (sound); the skip
-                    // is recorded and clears search_complete.
-                    try {
-                        preTable.push_back(
-                            st_fubini_lr(prev_polys, xvar_indices[bit], sings));
-                    } catch (const LrStepTooLarge& e) {
-                        ++skipped_paths;
-                        if (g_lr_trace.level > 0) {
-                            std::fprintf(stderr,
-                                "[lrtrace] skipped parent path bits=%llx "
-                                "pivot=%zu: %s\n",
-                                static_cast<unsigned long long>(bits),
-                                xvar_indices[bit], e.what());
-                            std::fflush(stderr);
+
+            // Step A: build set_table[bits] only if a downstream layer or sings needs it.
+            if (need_step_a) {
+                std::vector<std::vector<Poly>> set_for_bits(G);
+                bool subset_unreachable = false;
+                for (size_t g = 0; g < G; ++g) {
+                    std::vector<std::vector<Poly>> preTable;
+                    preTable.reserve(size);
+                    for (size_t bit = 0; bit < n; ++bit) {
+                        if (!(bits & (1ull << bit))) continue;
+                        const uint64_t prev_bits = bits ^ (1ull << bit);
+                        if (prune_on && score_pruned.count(prev_bits)) continue;
+                        if (size_skipped.count(prev_bits)) continue;
+                        auto it = set_table.find(prev_bits);
+                        if (it == set_table.end()) {
+                            if (prune_on) continue;
+                            throw std::runtime_error(
+                                "find_lr_orders: missing parent subset state");
                         }
-                        continue;
+                        const auto& prev_polys = it->second[g];
+                        if (g_lr_trace.level > 0) {
+                            g_lr_trace.cur_bits = bits;
+                            g_lr_trace.cur_pivot = xvar_indices[bit];
+                        }
+                        try {
+                            preTable.push_back(
+                                st_fubini_lr(prev_polys, xvar_indices[bit], sings));
+                        } catch (const LrStepTooLarge& e) {
+                            ++out.local_skipped_paths;
+                            if (g_lr_trace.level > 0) {
+                                std::fprintf(stderr,
+                                    "[lrtrace] skipped parent path bits=%llx "
+                                    "pivot=%zu: %s\n",
+                                    static_cast<unsigned long long>(bits),
+                                    xvar_indices[bit], e.what());
+                                std::fflush(stderr);
+                            }
+                            continue;
+                        }
+                    }
+                    if (preTable.empty()) { subset_unreachable = true; break; }
+                    set_for_bits[g] = intersect_proportional(preTable);
+                    if (euler_filter_on && !set_for_bits[g].empty()) {
+                        std::vector<size_t> subset_vars;
+                        subset_vars.reserve(size);
+                        for (size_t b = 0; b < n; ++b)
+                            if (bits & (1ull << b))
+                                subset_vars.push_back(xvar_indices[b]);
+                        set_for_bits[g] = chi_filter_letters(
+                            group_polys[g], subset_vars, set_for_bits[g],
+                            chi_caches[g]);
                     }
                 }
-                // LOAD-BEARING (adversarial review 2026-09-14): an empty
-                // preTable would intersect to an EMPTY letter set, which
-                // Step B accepts as trivially linear -- a false LR.  A
-                // subset with no surviving path must be unreachable.
-                if (preTable.empty()) { subset_unreachable = true; break; }
-                set_for_bits[g] = intersect_proportional(preTable);
-                if (euler_filter_on && !set_for_bits[g].empty()) {
-                    std::vector<size_t> subset_vars;
-                    subset_vars.reserve(size);
-                    for (size_t b = 0; b < n; ++b)
-                        if (bits & (1ull << b))
-                            subset_vars.push_back(xvar_indices[b]);
-                    set_for_bits[g] = chi_filter_letters(
-                        group_polys[g], subset_vars, set_for_bits[g],
-                        chi_caches[g]);
+                if (subset_unreachable) {
+                    out.unreachable = true;
+                    return;
                 }
+                out.has_set = true;
+                out.set_for_bits = std::move(set_for_bits);
             }
-            if (subset_unreachable) {
-                // Issue #52 round 6: no surviving path into this subset
-                // (every parent path was refused by the fuse): treat it as
-                // unreachable, like a score-pruned subset.  It gets no
-                // set_table / orders_table entry, so no order passes
-                // through it and the verdict is marked incomplete.
-                size_skipped.insert(bits);
-                if (g_lr_trace.level > 0) {
-                    std::fprintf(stderr,
-                        "[lrtrace] subset bits=%llx unreachable: every parent "
-                        "path skipped by the predicted-cost fuse\n",
-                        static_cast<unsigned long long>(bits));
-                }
-                continue;
-            }
-            set_table[bits] = std::move(set_for_bits);
 
-            // Step B: compute orders_table[bits] via DP extension.
+            // Step B: compute orders_table[bits] via DP extension (reads only layer size-1).
             LrResult best{{}, INF, {}};
-
-            // HyperIntica-parity guard.  Mirrors the runtime check in
-            // linear_factors.cpp:1444-1460 (wide path) / :1212-1229
-            // (narrow PIVOT path), which is gated by
-            // LFForbiddenVarsScope set at integration_step.cpp:1265.
-            // A deg-2 letter base polynomial whose Wm/Wp definition
-            // uses any not-yet-integrated Feynman parameter is refused
-            // at runtime (pushed to out.nonlinear, then partial_fractions
-            // throws "nonlinear factor in denominator").  Modelling the
-            // same rejection here keeps the LR-scorer in sync with the
-            // integrator: gauges whose runtime guard would crash are
-            // scored NOLR rather than picked optimistically.
-            //
-            // Forbidden set for this DP node is the set of vars that
-            // are still un-integrated AFTER taking this step --- i.e.,
-            // the unset bits of `bits` (the post-step bitmask), mapped
-            // through xvar_indices to wide-context indices.  The set
-            // is the same for every candidate `bit` at this `bits`
-            // node, so it is computed once.  By construction `var_idx
-            // = xvar_indices[bit]` is NEVER in forbidden_after_step
-            // (its bit is set in `bits`; xvar_indices is injective by
-            // handlers.cpp:367-369), so the runtime's defensive
-            // `if (v == var_idx) continue` skip is structurally a
-            // no-op here, but kept for line-for-line parity.
             std::vector<size_t> forbidden_after_step;
             if (allow_algebraic_letters) {
                 forbidden_after_step.reserve(n);
@@ -1137,25 +1249,12 @@ LrResult find_lr_orders(
                 auto it = orders_table.find(prev_bits);
                 if (it == orders_table.end()) continue;
                 const LrResult& prev = it->second;
-                if (prev.nolr()) continue;  // parent is NOLR; skip
+                if (prev.nolr()) continue;
 
-                // Precondition: every poly in set[g][prev_bits] has
-                // degree ≤ max_deg in x_bit.  max_deg = 1 under classic
-                // FindRoots=False; = 2 when algebraic letters are allowed
-                // (HF's integrator allocates Wm_i/Wp_i for deg-2 factors
-                // at integration time).
                 const size_t var_idx = xvar_indices[bit];
-                long max_deg = allow_algebraic_letters ? 2L : 1L;
-                {
-                    const char* env = std::getenv("HF_LR_MAX_DEG");
-                    if (env && allow_algebraic_letters) max_deg = std::atol(env);
-                }
-                // operator[] is safe here only because an unreachable /
-                // pruned parent has NO orders_table entry, and the
-                // orders_table.find(prev_bits) guard above `continue`d on
-                // it (every set_table write is paired with an orders_table
-                // write).  Do not reorder those two lookups.
-                const auto& prev_set_all = set_table[prev_bits];
+                const auto it_set = set_table.find(prev_bits);
+                if (it_set == set_table.end()) continue;
+                const auto& prev_set_all = it_set->second;
                 bool all_linear = true;
                 double extension_score = prev.score;
                 std::vector<Poly> step_root_polys;
@@ -1163,24 +1262,13 @@ LrResult find_lr_orders(
                     const auto& gpolys = prev_set_all[g];
                     for (const auto& p : gpolys) {
                         const long d = p.degree_in_var(var_idx);
-                        // Pivot-free letters pass through the step.
                         if (d < 1) continue;
-                        // Shared helper (factor-table spec): degree
-                        // window + deg-2 forbidden-var guard; the
-                        // forbidden set is empty when algebraic
-                        // letters are off, and d > max_deg = 1 already
-                        // rejects deg-2 there.
                         if (!lr_letter_admissible(p, var_idx,
-                                forbidden_after_step, max_deg)) {
+                                forbidden_after_step, max_deg_global)) {
                             all_linear = false;
                             break;
                         }
                         if (d >= 2 && allow_algebraic_letters) {
-                            // Phase 7-vii: collect the deg-2 polynomial
-                            // so the caller knows which polys to turn
-                            // into Wm/Wp at integration time.  Mma's
-                            // STFasterFubini2 returns the same list as
-                            // result[[2]] under FindRoots=True.
                             step_root_polys.push_back(p);
                         }
                     }
@@ -1203,16 +1291,77 @@ LrResult find_lr_orders(
                                      std::move(new_roots)};
                 }
             }
-            if (!best.nolr()) any_live_at_size = true;
-            orders_table[bits] = best;
+            out.best = std::move(best);
+        };
+
+#ifdef HF_HAVE_OPENMP
+        const bool do_parallel =
+            omp_allowed && sings == nullptr && !euler_filter_on &&
+            g_lr_trace.level == 0 && n_sub >= 2 && omp_get_max_threads() > 1;
+#else
+        const bool do_parallel = false;
+#endif
+
+        if (do_parallel) {
+            std::vector<SubsetOutcome> outcomes(n_sub);
+            std::mutex exc_mu;
+            std::exception_ptr first_exc;
+            std::atomic<bool> aborted{false};
+
+            #pragma omp parallel for schedule(dynamic, 1)
+            for (ptrdiff_t idx = 0; idx < static_cast<ptrdiff_t>(n_sub); ++idx) {
+                if (aborted.load(std::memory_order_relaxed)) continue;
+                try {
+                    eval_subset(subsets[static_cast<size_t>(idx)],
+                                outcomes[static_cast<size_t>(idx)]);
+                } catch (...) {
+                    aborted.store(true, std::memory_order_relaxed);
+                    std::lock_guard<std::mutex> lk(exc_mu);
+                    if (!first_exc) first_exc = std::current_exception();
+                }
+            }
+            if (first_exc) std::rethrow_exception(first_exc);
+
+            for (size_t idx = 0; idx < n_sub; ++idx) {
+                auto& o = outcomes[idx];
+                skipped_paths += o.local_skipped_paths;
+                if (o.pruned) {
+                    score_pruned.insert(o.bits);
+                    continue;
+                }
+                if (o.unreachable) {
+                    size_skipped.insert(o.bits);
+                    continue;
+                }
+                if (o.has_set) set_table[o.bits] = std::move(o.set_for_bits);
+                if (!o.best.nolr()) any_live_at_size = true;
+                orders_table[o.bits] = std::move(o.best);
+            }
+        } else {
+            for (uint64_t bits : subsets) {
+                SubsetOutcome o;
+                eval_subset(bits, o);
+                skipped_paths += o.local_skipped_paths;
+                if (o.pruned) {
+                    score_pruned.insert(o.bits);
+                    continue;
+                }
+                if (o.unreachable) {
+                    size_skipped.insert(o.bits);
+                    if (g_lr_trace.level > 0) {
+                        std::fprintf(stderr,
+                            "[lrtrace] subset bits=%llx unreachable: every parent "
+                            "path skipped by the predicted-cost fuse\n",
+                            static_cast<unsigned long long>(o.bits));
+                    }
+                    continue;
+                }
+                if (o.has_set) set_table[o.bits] = std::move(o.set_for_bits);
+                if (!o.best.nolr()) any_live_at_size = true;
+                orders_table[o.bits] = std::move(o.best);
+            }
         }
 
-        // ScorePruneFactor: mark, for the NEXT size, every subset whose
-        // best-order score exceeds score_prune_factor * (the lowest score
-        // among non-pruned subsets at THIS size).  NOLR / unreachable
-        // subsets are pruned too (they cannot lead to an LR order).  The
-        // full subset (size == n) has no children, so there is nothing to
-        // prune for it.
         if (prune_on && size < n) {
             double best_score = INF;
             for (uint64_t bits : subsets) {
@@ -1233,18 +1382,6 @@ LrResult find_lr_orders(
             }
         }
 
-        // Early NOLR exit (2026-06-06, value-preserving): NOLR
-        // propagates — an order at size k+1 extends a non-NOLR parent
-        // of size k, so if EVERY subset at this size is NOLR the final
-        // verdict is NOLR with certainty.  Returning now skips the
-        // remaining (and most expensive) levels of the DP; the result
-        // is identical to running them.  This is what made genuinely
-        // NOLR faces burn the full 2^n table before reporting.
-        //
-        // SUPPRESSED under carry-discharge: `any_live_at_size` is the
-        // STRICT (terminal-only) verdict; a face that is Strict-NOLR at
-        // some size can still be carried-LR, so exiting here would
-        // under-find.  The carry DFS below needs the full set_table.
         if (!do_carry && !any_live_at_size) {
             if (g_lr_trace.level > 0) {
                 std::fprintf(stderr,
@@ -1259,24 +1396,12 @@ LrResult find_lr_orders(
             return early;
         }
 
-        // Memory pruning: drop size-(size-1) set entries, they're no
-        // longer referenced at size-(size+1) iterations.
-        //
-        // SUPPRESSED under carry-discharge: the per-path DFS reads the
-        // parent subset's letters at EVERY depth (size 0..n-1), so the
-        // whole table must survive the size loop.  In the production
-        // per-gauge regime n is the post-gauge variable count (small),
-        // so retaining 2^n subset states is acceptable — and the DP
-        // already materializes set_table[bits] for all bits at each
-        // size before this prune, so suppressing it only changes the
-        // table's LIFETIME, not its peak per-size width.
         if (!do_carry && size >= 1) {
             auto prev_subsets = subsets_of_size(n, size - 1);
             for (uint64_t k : prev_subsets) set_table.erase(k);
         }
 
         if (g_lr_trace.level > 0) {
-            // Largest surviving letter set at this size (post-intersect).
             size_t max_set = 0, max_terms = 0;
             for (const auto& kv : set_table) {
                 for (const auto& gl : kv.second) {
@@ -1285,6 +1410,10 @@ LrResult find_lr_orders(
                         max_terms = std::max(max_terms, p.n_terms());
                 }
             }
+            const long sh = g_lr_memo.step_hit.load(std::memory_order_relaxed);
+            const long sm = g_lr_memo.step_miss.load(std::memory_order_relaxed);
+            const long fh = g_lr_memo.fac_hit.load(std::memory_order_relaxed);
+            const long fm = g_lr_memo.fac_miss.load(std::memory_order_relaxed);
             std::fprintf(stderr,
                 "[lrtrace] size=%zu/%zu done: steps=%ld res=%ld(%.1fs) "
                 "disc=%.1fs lc=%.1fs factor=%ld(%.1fs) dedup=%.1fs "
@@ -1295,8 +1424,7 @@ LrResult find_lr_orders(
                 g_lr_trace.n_factor, g_lr_trace.t_factor,
                 g_lr_trace.t_dedup, max_set, max_terms,
                 g_lr_trace.max_res_terms,
-                g_lr_memo.step_hit, g_lr_memo.step_hit + g_lr_memo.step_miss,
-                g_lr_memo.fac_hit, g_lr_memo.fac_hit + g_lr_memo.fac_miss);
+                sh, sh + sm, fh, fh + fm);
             if (euler_filter_on) {
                 const ChiFilterStats cs = chi_filter_stats();
                 std::fprintf(stderr,
@@ -1462,15 +1590,23 @@ build_lr_set_table(const std::vector<std::vector<Poly>>& group_polys,
     const size_t G = group_polys.size();
     const size_t n = xvar_indices.size();
     std::unordered_map<uint64_t, std::vector<std::vector<Poly>>> set_table;
-    // Issue #52 round 6: subsets with no surviving parent path (every path
-    // refused by the predicted-cost fuse) are left ABSENT from the table;
-    // the verify walk reports a missing prefix as inconclusive.
     std::unordered_set<uint64_t> unreachable;
     size_t skipped_paths = 0;
+    const bool omp_allowed = !env_flag_off("HF_LR_OPENMP");
     // Seed: set_table[{}] = the raw group polynomials.
     set_table[0] = group_polys;
-    for (size_t size = 1; size <= n; ++size) {
-        for (uint64_t bits : subsets_of_size(n, size)) {
+    // verify_order_is_lr only reads prefixes of size 0 .. n-1; size == n is unused.
+    for (size_t size = 1; size < n; ++size) {
+        auto subsets = subsets_of_size(n, size);
+        const size_t n_sub = subsets.size();
+        struct LayerOut {
+            uint64_t bits = 0;
+            bool unreach = false;
+            size_t skipped = 0;
+            std::vector<std::vector<Poly>> set_for_bits;
+        };
+        auto eval_one = [&](uint64_t bits, LayerOut& out) {
+            out.bits = bits;
             std::vector<std::vector<Poly>> set_for_bits(G);
             bool subset_unreachable = false;
             for (size_t g = 0; g < G; ++g) {
@@ -1487,24 +1623,56 @@ build_lr_set_table(const std::vector<std::vector<Poly>>& group_polys,
                     try {
                         preTable.push_back(
                             st_fubini_lr(it->second[g], xvar_indices[bit], nullptr));
-                    } catch (const LrStepTooLarge& e) {
-                        ++skipped_paths;
-                        if (g_lr_trace.level > 0) {
-                            std::fprintf(stderr,
-                                "[lrtrace] verify: skipped parent path bits=%llx "
-                                "pivot=%zu: %s\n",
-                                static_cast<unsigned long long>(bits),
-                                xvar_indices[bit], e.what());
-                            std::fflush(stderr);
-                        }
+                    } catch (const LrStepTooLarge&) {
+                        ++out.skipped;
                         continue;
                     }
                 }
                 if (preTable.empty()) { subset_unreachable = true; break; }
                 set_for_bits[g] = intersect_proportional(preTable);
             }
-            if (subset_unreachable) { unreachable.insert(bits); continue; }
-            set_table[bits] = std::move(set_for_bits);
+            if (subset_unreachable) {
+                out.unreach = true;
+                return;
+            }
+            out.set_for_bits = std::move(set_for_bits);
+        };
+#ifdef HF_HAVE_OPENMP
+        const bool do_parallel =
+            omp_allowed && g_lr_trace.level == 0 && n_sub >= 2 && omp_get_max_threads() > 1;
+#else
+        const bool do_parallel = false;
+#endif
+        if (do_parallel) {
+            std::vector<LayerOut> outs(n_sub);
+            std::mutex exc_mu;
+            std::exception_ptr first_exc;
+            std::atomic<bool> aborted{false};
+            #pragma omp parallel for schedule(dynamic, 1)
+            for (ptrdiff_t idx = 0; idx < static_cast<ptrdiff_t>(n_sub); ++idx) {
+                if (aborted.load(std::memory_order_relaxed)) continue;
+                try {
+                    eval_one(subsets[static_cast<size_t>(idx)], outs[static_cast<size_t>(idx)]);
+                } catch (...) {
+                    aborted.store(true, std::memory_order_relaxed);
+                    std::lock_guard<std::mutex> lk(exc_mu);
+                    if (!first_exc) first_exc = std::current_exception();
+                }
+            }
+            if (first_exc) std::rethrow_exception(first_exc);
+            for (auto& o : outs) {
+                skipped_paths += o.skipped;
+                if (o.unreach) { unreachable.insert(o.bits); continue; }
+                set_table[o.bits] = std::move(o.set_for_bits);
+            }
+        } else {
+            for (uint64_t bits : subsets) {
+                LayerOut o;
+                eval_one(bits, o);
+                skipped_paths += o.skipped;
+                if (o.unreach) { unreachable.insert(o.bits); continue; }
+                set_table[o.bits] = std::move(o.set_for_bits);
+            }
         }
     }
     if (skipped_paths_out != nullptr) *skipped_paths_out = skipped_paths;
@@ -1529,15 +1697,15 @@ OrderVerifyResult verify_order_is_lr(
     if (group_polys.empty() || n == 0) { res.is_lr = true; return res; }
     const size_t G = group_polys.size();
 
-    // st_fubini_lr is called directly here (not via find_lr_orders), so reset
-    // its per-request step/factor memos (header contract).  Also reset the
-    // budget from the environment (header contract): the steady_clock
-    // deadline must start fresh, and resetting prevents a stale deadline
-    // (already in the past) from a prior budgeted find_lr_orders call in the
-    // same process from throwing LrBudgetExceeded spuriously here.  With the
-    // env vars unset this leaves the budget inert (no-op checks), so the
-    // verify verdict stays byte-identical to the pre-budget engine.
-    reset_lr_memos();
+    {
+        const PolyCtx* caller_ctx = nullptr;
+        for (const auto& gvec : group_polys) {
+            if (!gvec.empty()) { caller_ctx = &gvec[0].ctx(); break; }
+        }
+        if (caller_ctx == nullptr || caller_ctx != g_lr_memo.persistent_owner_ctx) {
+            reset_lr_memos();
+        }
+    }
     reset_lr_budget(/*for_verify=*/true);
 
     long max_deg = allow_algebraic_letters ? 2L : 1L;

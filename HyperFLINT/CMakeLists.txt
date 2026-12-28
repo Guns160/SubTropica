@@ -65,6 +65,7 @@ endif()
 # -------- Dependencies --------
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(FLINT REQUIRED IMPORTED_TARGET flint)
+find_library(FLINT_LIB NAMES flint HINTS ${FLINT_LIBRARY_DIRS})
 find_library(GMP_LIB NAMES gmp HINTS ${FLINT_LIBRARY_DIRS})
 
 # OpenMP — parallelizes the outer entry loop in integration_step.
@@ -80,6 +81,13 @@ option(HF_OPENMP "Enable OpenMP parallelism" ON)
 # this project").  Preset builds masked this by seeding -DHF_MIMALLOC.  Same
 # variable-ordering class as the v1.2.0 GMP/MPFR_STATIC_ARCHIVE CI bug.
 option(HF_MIMALLOC "Link CLI with mimalloc allocator (tst1/tst2 ~10% win)" ON)
+if(HF_MIMALLOC)
+    find_package(mimalloc 3.3 QUIET)
+    if(NOT mimalloc_FOUND)
+        message(STATUS "mimalloc >= 3.3 not found; disabling HF_MIMALLOC (using system allocator)")
+        set(HF_MIMALLOC OFF)
+    endif()
+endif()
 if(HF_OPENMP)
     find_package(OpenMP COMPONENTS CXX)
     if(NOT OpenMP_CXX_FOUND)
@@ -254,6 +262,9 @@ target_include_directories(hyperflint PUBLIC
 target_include_directories(hyperflint PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/xxhash)
 target_link_libraries(hyperflint PUBLIC PkgConfig::FLINT)
+if(FLINT_LIB)
+    target_link_libraries(hyperflint PUBLIC ${FLINT_LIB})
+endif()
 if(GMP_LIB)
     target_link_libraries(hyperflint PUBLIC ${GMP_LIB})
 endif()
@@ -303,6 +314,9 @@ target_include_directories(hyperflint_nomp PUBLIC
 target_include_directories(hyperflint_nomp PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/xxhash)
 target_link_libraries(hyperflint_nomp PUBLIC PkgConfig::FLINT)
+if(FLINT_LIB)
+    target_link_libraries(hyperflint_nomp PUBLIC ${FLINT_LIB})
+endif()
 if(GMP_LIB)
     target_link_libraries(hyperflint_nomp PUBLIC ${GMP_LIB})
 endif()
