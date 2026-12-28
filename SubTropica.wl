@@ -16,7 +16,17 @@ Get[FileNameJoin[{DirectoryName[$InputFileName], "mzv.wl"}]];
 
 $QuietPrint=True;  (* Turn off HyperIntica prints*)
 $HyperInticaCheckDivergences = False;  (* SubTropica: tropical geometry guarantees finiteness, skip divergence checks for speed *)
-$PolymakeCommand = "/opt/homebrew/bin/polymake";
+$PolymakeCommand = SelectFirst[
+  {
+    FileNameJoin[{$HomeDirectory, ".feynall", "bin", "polymake"}],
+    FileNameJoin[{$HomeDirectory, ".local", "bin", "polymake"}],
+    "/opt/homebrew/bin/polymake",
+    "/usr/local/bin/polymake",
+    "/usr/bin/polymake"
+  },
+  FileExistsQ,
+  "/opt/homebrew/bin/polymake"
+];
 $GinshCommand    = "/opt/homebrew/bin/ginsh";
 $MapleCommand    = "maple";
 

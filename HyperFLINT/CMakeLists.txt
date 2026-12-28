@@ -89,6 +89,17 @@ if(HF_MIMALLOC)
     endif()
 endif()
 if(HF_OPENMP)
+    if(APPLE AND NOT DEFINED OpenMP_CXX_FLAGS)
+        foreach(_omp_prefix "/opt/homebrew/opt/libomp" "/usr/local/opt/libomp")
+            if(EXISTS "${_omp_prefix}/include/omp.h" AND EXISTS "${_omp_prefix}/lib/libomp.dylib")
+                set(OpenMP_CXX_FLAGS "-Xpreprocessor -fopenmp -I${_omp_prefix}/include" CACHE STRING "" FORCE)
+                set(OpenMP_CXX_LIB_NAMES "omp" CACHE STRING "" FORCE)
+                set(OpenMP_omp_LIBRARY "${_omp_prefix}/lib/libomp.dylib" CACHE FILEPATH "" FORCE)
+                message(STATUS "Auto-detected Homebrew libomp at ${_omp_prefix}")
+                break()
+            endif()
+        endforeach()
+    endif()
     find_package(OpenMP COMPONENTS CXX)
     if(NOT OpenMP_CXX_FOUND)
         message(WARNING "HF_OPENMP=ON but OpenMP not found; "
@@ -372,12 +383,31 @@ option(HF_CLI_STATIC_DEPS
 # (the arm64 CI leg). CI seeds HF_FLINT_STATIC_ARCHIVE via -D; the GMP/MPFR
 # defaults below cover the arm64 runner, and the x86_64 leg overrides them via
 # -D for /usr/local.
+set(_HF_DEFAULT_FLINT_ARCHIVE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/macos-arm64/libflint.a")
+if(NOT EXISTS "${_HF_DEFAULT_FLINT_ARCHIVE}")
+    foreach(_flint_cand
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/macos-arm64/lib/libflint.a"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/macos-x86_64/lib/libflint.a"
+        "${CMAKE_CURRENT_SOURCE_DIR}/flint-static/lib/libflint.a")
+        if(EXISTS "${_flint_cand}")
+            set(_HF_DEFAULT_FLINT_ARCHIVE "${_flint_cand}")
+            break()
+        endif()
+    endforeach()
+endif()
+if(EXISTS "/opt/homebrew/lib/libgmp.a")
+    set(_HF_DEFAULT_BREW_LIB "/opt/homebrew/lib")
+elseif(EXISTS "/usr/local/lib/libgmp.a")
+    set(_HF_DEFAULT_BREW_LIB "/usr/local/lib")
+else()
+    set(_HF_DEFAULT_BREW_LIB "/opt/homebrew/lib")
+endif()
 set(HF_FLINT_STATIC_ARCHIVE
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/macos-arm64/libflint.a"
+    "${_HF_DEFAULT_FLINT_ARCHIVE}"
     CACHE FILEPATH "Static libflint.a archive (LFS-tracked; see HyperFLINT/third_party/README.md to rebuild)")
-set(HF_GMP_STATIC_ARCHIVE  "/opt/homebrew/lib/libgmp.a"
+set(HF_GMP_STATIC_ARCHIVE  "${_HF_DEFAULT_BREW_LIB}/libgmp.a"
     CACHE FILEPATH "Static libgmp.a archive (Homebrew default)")
-set(HF_MPFR_STATIC_ARCHIVE "/opt/homebrew/lib/libmpfr.a"
+set(HF_MPFR_STATIC_ARCHIVE "${_HF_DEFAULT_BREW_LIB}/libmpfr.a"
     CACHE FILEPATH "Static libmpfr.a archive (Homebrew default)")
 
 # -------- Static-deps variant for the CLI (portable distribution) --------
@@ -504,7 +534,15 @@ if(APPLE AND NOT HF_MIMALLOC)
         "-Wl,-U,_mi_calloc"
         "-Wl,-U,_mi_aligned_alloc"
         "-Wl,-U,_mi_collect"
-        "-Wl,-U,_mi_process_info")
+        "-Wl,-U,_mi_process_info"
+        "-Wl,-U,_mi_heap_main"
+        "-Wl,-U,_mi_heap_visit_blocks"
+        "-Wl,-U,_mi_subproc_main"
+        "-Wl,-U,_mi_subproc_visit_heaps"
+        "-Wl,-U,_mi_heap_visit_abandoned_blocks"
+        "-Wl,-U,_mi_option_set"
+        "-Wl,-U,_mi_option_get"
+        "-Wl,-U,_mi_heap_collect")
 endif()
 
 # -------- Microbench: Poly::mul wide-vs-narrow --------
