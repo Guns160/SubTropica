@@ -313,12 +313,11 @@ constexpr slong kNarrowMulMinSideLen  = 4;
 
 namespace {
 inline bool mul_narrow_enabled() {
-    static int cached = -1;
-    if (cached < 0) {
+    static const bool enabled = []() {
         const char* s = HF_FLAG_MUL_NARROW;
-        cached = (s && s[0] && s[0] != '0') ? 1 : 0;
-    }
-    return cached == 1;
+        return s && s[0] && s[0] != '0';
+    }();
+    return enabled;
 }
 
 // HF_DUMP_MUL=path: one-shot diagnostic.  When set, Poly::mul calls in
@@ -339,39 +338,35 @@ struct DumpMulState {
     std::atomic<long> count{0};
     long skip = 0;
     long limit = 500;
-    bool initialized = false;
     bool enabled = false;
+
+    DumpMulState() {
+        const char* path = HF_FLAG_DUMP_MUL;
+        if (path && path[0]) {
+            if (const char* sk = HF_FLAG_DUMP_MUL_SKIP)
+                skip = std::atol(sk);
+            if (const char* lm = HF_FLAG_DUMP_MUL_LIMIT)
+                limit = std::atol(lm);
+            char fullpath[1200];
+            std::snprintf(fullpath, sizeof(fullpath), "%s.%d",
+                          path, static_cast<int>(getpid()));
+            fp = std::fopen(fullpath, "w");
+            if (fp) {
+                std::fprintf(fp,
+                    "seq,la,lb,nvars_wide,used_count,worth_narrowing,"
+                    "max_deg_a,max_deg_b,max_coef_bits,total_coef_bits,"
+                    "narrow_us,wide_us\n");
+                std::fflush(fp);
+                enabled = true;
+            }
+        }
+    }
 };
 
 DumpMulState& dump_mul_state() { static DumpMulState s; return s; }
 
 inline bool dump_mul_enabled() {
     auto& s = dump_mul_state();
-    if (!s.initialized) {
-        std::lock_guard<std::mutex> lk(s.mu);
-        if (!s.initialized) {
-            const char* path = HF_FLAG_DUMP_MUL;
-            if (path && path[0]) {
-                if (const char* sk = HF_FLAG_DUMP_MUL_SKIP)
-                    s.skip = std::atol(sk);
-                if (const char* lm = HF_FLAG_DUMP_MUL_LIMIT)
-                    s.limit = std::atol(lm);
-                char fullpath[1200];
-                std::snprintf(fullpath, sizeof(fullpath), "%s.%d",
-                              path, static_cast<int>(getpid()));
-                s.fp = std::fopen(fullpath, "w");
-                if (s.fp) {
-                    std::fprintf(s.fp,
-                        "seq,la,lb,nvars_wide,used_count,worth_narrowing,"
-                        "max_deg_a,max_deg_b,max_coef_bits,total_coef_bits,"
-                        "narrow_us,wide_us\n");
-                    std::fflush(s.fp);
-                    s.enabled = true;
-                }
-            }
-            s.initialized = true;
-        }
-    }
     if (!s.enabled) return false;
     const long n = s.count.load(std::memory_order_relaxed);
     return n >= s.skip && n < s.skip + s.limit;

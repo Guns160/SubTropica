@@ -29,7 +29,7 @@ cd "flint-${FLINT_VERSION}"
   --enable-static --disable-shared \
   --with-gmp="${BREW_PREFIX}" \
   --with-mpfr="${BREW_PREFIX}" \
-  CFLAGS="-O2 -fvisibility=hidden"
+  CFLAGS="-O2 -fvisibility=hidden -fexceptions"
 # WANT_LTO=1 makes FLINT archive individual .o files rather than
 # per-module merged .o files.  This is required for static linking
 # into the CLI binary on macOS: FLINT's merged objects contain

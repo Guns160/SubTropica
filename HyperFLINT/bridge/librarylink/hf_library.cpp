@@ -34,6 +34,7 @@
 
 #include "hyperflint/algebra/algebraic_letters.hpp"
 #include "hyperflint/bridge/handlers.hpp"
+#include "hyperflint/integrator/lr_search.hpp"
 
 #include <cstring>
 #include <exception>
@@ -97,10 +98,13 @@ DLLEXPORT int WolframLibrary_initialize(WolframLibraryData /*libData*/) {
 }
 
 DLLEXPORT void WolframLibrary_uninitialize(WolframLibraryData /*libData*/) {
-    // Reset the global algebraic-letter table so a later LibraryFunctionLoad
-    // into the same process doesn't inherit state.
+    // Reset process-global caches and persistent LR FLINT state (g_lr_memo
+    // strictly before PolyCtx) BEFORE flint_cleanup_master() and static
+    // teardown so no FLINT objects survive past unload (RC-2).
     try {
         hyperflint::AlgebraicLetterTable::global().clear();
+        hyperflint::lr_search::reset_lr_memos();
+        flint_cleanup_master();
     } catch (...) {
         // cleanup failure ignored; process may be exiting
     }
@@ -124,15 +128,16 @@ DLLEXPORT int hf_version(WolframLibraryData /*libData*/,
 // -------- hf_clear_state --------
 //
 // Signature:  Integer = hf_clear_state[]
-// Resets AlgebraicLetterTable::global() so a subsequent call sees a
-// clean slate.  For find_lr_orders this is a no-op; for
-// hyperflint_sym (when added) it prevents Wm/Wp letter-index collisions
-// across independent calls.  Returns 0 on success.
+// Resets AlgebraicLetterTable::global() and persistent LR memo/PolyCtx state
+// so a subsequent call sees a clean slate and FLINT pools can be reclaimed.
+// Returns 0 on success.
 DLLEXPORT int hf_clear_state(WolframLibraryData /*libData*/,
                              mint /*Argc*/, MArgument* /*Args*/,
                              MArgument Res) {
     try {
         hyperflint::AlgebraicLetterTable::global().clear();
+        hyperflint::lr_search::reset_lr_memos();
+        flint_cleanup_master();
         MArgument_setInteger(Res, 0);
         return LIBRARY_NO_ERROR;
     } catch (...) {
@@ -161,16 +166,15 @@ DLLEXPORT int hf_find_lr_orders(WolframLibraryData /*libData*/,
         std::string response = hyperflint::handlers::find_lr_orders(
             std::string(input));
 
-        // Release FLINT's thread-local allocator pools across all OMP
-        // threads.  Without this, each per-thread pool grows
-        // monotonically across calls and the cumulative RSS of an
-        // Mma subkernel that dispatches many faces (e.g. 3l3pt's
-        // ord_*_face_*) climbs until the OS OOM-kills the kernel
-        // (silent partial-integration via Get::noopen on missing
-        // result_ct_*.m files; see notes/hf_3l3pt_session_2026-05-02/
-        // run_3l3pt_postpatch_hf.stdout).  flint_cleanup_master is
-        // the documented multi-thread cleanup entry point; idempotent.
-        flint_cleanup_master();
+        // RC-2: NEVER invoke flint_cleanup_master() while live FLINT
+        // Poly/PolyCtx objects exist in g_lr_memo (persistent cross-face
+        // memo). When HF_LR_PERSIST_MEMO=0 (no live persistent state),
+        // cleanup is safe immediately; otherwise hf_hyperflint_sym /
+        // hf_clear_state / WolframLibrary_uninitialize clear LR state
+        // before calling flint_cleanup_master().
+        if (!hyperflint::lr_search::has_live_persistent_lr_state()) {
+            flint_cleanup_master();
+        }
 
         // LibraryFunction convention: the library owns the input string
         // until disown; the return UTF8String is handed to Mma.
@@ -215,6 +219,7 @@ DLLEXPORT int hf_factor_table(WolframLibraryData /*libData*/,
         hyperflint::AlgebraicLetterTable::global().clear();
         std::string response = hyperflint::handlers::factor_table(
             std::string(input));
+        hyperflint::lr_search::reset_lr_memos();
         flint_cleanup_master();
         return set_utf8_result(Res, response);
     } catch (const std::exception& e) {
@@ -251,6 +256,7 @@ DLLEXPORT int hf_find_lr_orders_scan(WolframLibraryData /*libData*/,
         std::string response = hyperflint::handlers::find_lr_orders_scan(
             std::string(input));
 
+        hyperflint::lr_search::reset_lr_memos();
         flint_cleanup_master();
 
         return set_utf8_result(Res, response);
@@ -297,6 +303,11 @@ DLLEXPORT int hf_hyperflint_sym(WolframLibraryData /*libData*/,
 
         std::string response = hyperflint::handlers::hyperflint_sym(
             std::string(input));
+
+        // Release persistent LR FLINT state strictly BEFORE
+        // flint_cleanup_master() so zero FLINT Poly/PolyCtx objects remain
+        // live during FLINT pool teardown (RC-2).
+        hyperflint::lr_search::reset_lr_memos();
 
         // Release FLINT's thread-local allocator pools across all OMP
         // threads.  Without this, each per-thread pool grows

@@ -157,16 +157,27 @@ std::vector<Poly> st_fubini_lr(const std::vector<Poly>& polys, size_t var_idx,
 std::vector<Poly> dedup_proportional(const std::vector<Poly>& polys);
 
 // Deficiency-3 cure (2026-06-06): reset the per-request step/factor
-// memo layers inside st_fubini_lr (value-preserving caches keyed on
-// poly strings; see notes/hf_lr_search_deficiencies.md).  Called
-// automatically at find_lr_orders entry; external drivers that loop
-// st_fubini_lr directly (lr_scan) must call it once per request to
-// bound memo memory.  Opt-outs: HF_LR_STEP_MEMO=0 / HF_LR_FACTOR_MEMO=0.
+// memo layers inside st_fubini_lr and release any co-owned persistent
+// PolyCtx so ZERO live FLINT objects remain in lr_search (required
+// before flint_cleanup_master() and during LibraryLink teardown).
+// Opt-outs: HF_LR_STEP_MEMO=0 / HF_LR_FACTOR_MEMO=0 / HF_LR_PERSIST_MEMO=0.
 void reset_lr_memos();
-// FeynALL Phase 2: bind memo lifetime to a caller-owned persistent PolyCtx
-// (e.g. cached shared_ptr<PolyCtx> in handlers.cpp) so repeated faces of the
-// same diagram reuse warm step & factor memos safely with zero dangling refs.
-void reset_lr_memos_for_ctx(const PolyCtx* persistent_ctx);
+
+// Co-owned persistent PolyCtx acquisition (RC-2 fix): returns a shared_ptr
+// to the PolyCtx for `all_vars`. When HF_LR_PERSIST_MEMO is enabled (default),
+// `g_lr_memo` co-owns the active PolyCtx strictly BEFORE its shard maps in
+// member order so cached Poly objects are ALWAYS destroyed before their
+// PolyCtx — eliminating static-destruction-order UAF on dlclose / exit.
+// When `all_vars` changes, the entry cap is hit, or HF_LR_PERSIST_MEMO=0,
+// all cached Poly objects are cleared strictly before the prior PolyCtx is
+// released.
+std::shared_ptr<PolyCtx> acquire_persistent_lr_ctx(
+    const std::vector<std::string>& all_vars);
+
+// True iff lr_search currently retains a persistent PolyCtx or cached Poly
+// entries. Callers (e.g. LibraryLink wrappers) must NOT invoke
+// flint_cleanup_master() while this returns true; call reset_lr_memos() first.
+bool has_live_persistent_lr_state();
 
 // Shared admissibility test for the LR DP and the factor-table builder
 // (spec docs/superpowers/specs/2026-06-11-stfactorpredictor-design.md):

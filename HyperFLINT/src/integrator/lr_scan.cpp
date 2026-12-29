@@ -382,6 +382,9 @@ ScanResult find_lr_orders_scan(
     // any stale (already-past) deadline from a prior budgeted call in the
     // same process; no-op when the budget env vars are unset.
     lr_search::reset_lr_memos();
+    struct ScopedLrScanMemoClear {
+        ~ScopedLrScanMemoClear() { lr_search::reset_lr_memos(); }
+    } lr_scan_memo_guard;
     lr_search::reset_lr_budget();
     // chi spawn breaker NOT reset per request (see the note in lr_search.cpp
     // find_lr_orders): it must persist across calls to cap a crashing-msolve

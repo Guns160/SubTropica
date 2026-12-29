@@ -137,7 +137,13 @@ struct LrMemo {
 
     bool step_on = true;
     bool factor_on = true;
-    const PolyCtx* persistent_owner_ctx = nullptr;
+    // Co-owned persistent PolyCtx (RC-2 fix): declared BEFORE `shards` so C++
+    // reverse-member-destruction order guarantees every cached FLINT `Poly`
+    // in `shards` is cleared strictly BEFORE `persistent_owner_ctx` destroys
+    // the underlying `PolyCtx` (safe even on dlclose without uninitialize).
+    mutable std::mutex owner_mu;
+    std::string persistent_vars_key;
+    std::shared_ptr<PolyCtx> persistent_owner_ctx;
     std::array<Shard, kShards> shards;
     std::atomic<long> step_hit{0};
     std::atomic<long> step_miss{0};
@@ -145,6 +151,10 @@ struct LrMemo {
     std::atomic<long> fac_miss{0};
     std::atomic<size_t> step_count{0};
     std::atomic<size_t> fac_count{0};
+
+    ~LrMemo() {
+        clear_all_and_release_ctx();
+    }
 
     void clear_all() {
         for (auto& s : shards) {
@@ -158,6 +168,13 @@ struct LrMemo {
         fac_miss.store(0, std::memory_order_relaxed);
         step_count.store(0, std::memory_order_relaxed);
         fac_count.store(0, std::memory_order_relaxed);
+    }
+
+    void clear_all_and_release_ctx() {
+        std::lock_guard<std::mutex> lk(owner_mu);
+        clear_all();
+        persistent_owner_ctx.reset();
+        persistent_vars_key.clear();
     }
 
     static size_t shard_idx(const PolyHash128& h) noexcept {
@@ -716,24 +733,51 @@ std::vector<Poly> st_fubini_lr(const std::vector<Poly>& polys, size_t var_idx,
 }
 
 void reset_lr_memos() {
-    g_lr_memo.clear_all();
-    g_lr_memo.persistent_owner_ctx = nullptr;
+    g_lr_memo.clear_all_and_release_ctx();
     g_lr_memo.step_on   = !env_flag_off("HF_LR_STEP_MEMO");
     g_lr_memo.factor_on = !env_flag_off("HF_LR_FACTOR_MEMO");
 }
 
-void reset_lr_memos_for_ctx(const PolyCtx* persistent_ctx) {
+std::shared_ptr<PolyCtx> acquire_persistent_lr_ctx(
+    const std::vector<std::string>& all_vars) {
     g_lr_memo.step_on   = !env_flag_off("HF_LR_STEP_MEMO");
     g_lr_memo.factor_on = !env_flag_off("HF_LR_FACTOR_MEMO");
     const bool persist_on = !env_flag_off("HF_LR_PERSIST_MEMO");
-    if (persist_on && persistent_ctx != nullptr &&
-        persistent_ctx == g_lr_memo.persistent_owner_ctx &&
+
+    std::string key;
+    key.reserve(all_vars.size() * 8);
+    for (const auto& v : all_vars) {
+        key += v;
+        key += '\x1f';
+    }
+
+    std::lock_guard<std::mutex> lk(g_lr_memo.owner_mu);
+    if (persist_on &&
+        g_lr_memo.persistent_owner_ctx != nullptr &&
+        g_lr_memo.persistent_vars_key == key &&
         g_lr_memo.step_count.load(std::memory_order_relaxed) < LrMemo::kMaxStepEntries &&
         g_lr_memo.fac_count.load(std::memory_order_relaxed) < LrMemo::kMaxFactorEntries) {
-        return;  // Keep warm cross-face memos alive safely under persistent PolyCtx!
+        return g_lr_memo.persistent_owner_ctx;
     }
+
+    // Clear all cached Poly objects strictly BEFORE releasing the prior PolyCtx.
     g_lr_memo.clear_all();
-    g_lr_memo.persistent_owner_ctx = persist_on ? persistent_ctx : nullptr;
+    g_lr_memo.persistent_owner_ctx.reset();
+    g_lr_memo.persistent_vars_key.clear();
+
+    auto ctx_ptr = std::make_shared<PolyCtx>(all_vars);
+    if (persist_on) {
+        g_lr_memo.persistent_owner_ctx = ctx_ptr;
+        g_lr_memo.persistent_vars_key = std::move(key);
+    }
+    return ctx_ptr;
+}
+
+bool has_live_persistent_lr_state() {
+    std::lock_guard<std::mutex> lk(g_lr_memo.owner_mu);
+    return g_lr_memo.persistent_owner_ctx != nullptr ||
+           g_lr_memo.step_count.load(std::memory_order_relaxed) > 0 ||
+           g_lr_memo.fac_count.load(std::memory_order_relaxed) > 0;
 }
 
 void reset_lr_trace() { g_lr_trace = LrTrace{}; }
@@ -1069,18 +1113,33 @@ LrResult find_lr_orders(
         && std::strcmp(euler_env, "0") != 0;
     std::vector<ChiFilterCache> chi_caches(euler_filter_on ? G : 0);
 
-    // Per-request memo lifetime: if the caller explicitly bound an immortal
-    // persistent PolyCtx via reset_lr_memos_for_ctx (e.g. handlers.cpp),
-    // preserve warm cross-face memos; otherwise clear to avoid dangling ctx.
+    // Per-request memo lifetime: if the caller explicitly bound a co-owned
+    // persistent PolyCtx via acquire_persistent_lr_ctx (e.g. handlers.cpp),
+    // preserve warm cross-face memos; otherwise clear on entry AND on exit
+    // (RAII guard) so cached Poly objects never outlive a stack-local PolyCtx.
+    bool is_persistent_ctx = false;
     {
         const PolyCtx* caller_ctx = nullptr;
         for (const auto& gvec : group_polys) {
             if (!gvec.empty()) { caller_ctx = &gvec[0].ctx(); break; }
         }
-        if (caller_ctx == nullptr || caller_ctx != g_lr_memo.persistent_owner_ctx) {
+        {
+            std::lock_guard<std::mutex> lk(g_lr_memo.owner_mu);
+            is_persistent_ctx =
+                (caller_ctx != nullptr &&
+                 g_lr_memo.persistent_owner_ctx != nullptr &&
+                 caller_ctx == g_lr_memo.persistent_owner_ctx.get());
+        }
+        if (!is_persistent_ctx) {
             reset_lr_memos();
         }
     }
+    struct ScopedEphemeralMemoClear {
+        bool active;
+        ~ScopedEphemeralMemoClear() {
+            if (active) g_lr_memo.clear_all();
+        }
+    } ephemeral_memo_guard{!is_persistent_ctx};
     if (euler_filter_on) reset_chi_filter_stats();
 
     // HF_LR_TRACE diagnostic profiling (docs/env_flags.md).
@@ -1308,7 +1367,11 @@ LrResult find_lr_orders(
             std::exception_ptr first_exc;
             std::atomic<bool> aborted{false};
 
+#ifdef HF_OMP_FULL_SCHEDULES
             #pragma omp parallel for schedule(dynamic, 1)
+#else
+            #pragma omp parallel for schedule(static, 1)
+#endif
             for (ptrdiff_t idx = 0; idx < static_cast<ptrdiff_t>(n_sub); ++idx) {
                 if (aborted.load(std::memory_order_relaxed)) continue;
                 try {
@@ -1648,7 +1711,11 @@ build_lr_set_table(const std::vector<std::vector<Poly>>& group_polys,
             std::mutex exc_mu;
             std::exception_ptr first_exc;
             std::atomic<bool> aborted{false};
+#ifdef HF_OMP_FULL_SCHEDULES
             #pragma omp parallel for schedule(dynamic, 1)
+#else
+            #pragma omp parallel for schedule(static, 1)
+#endif
             for (ptrdiff_t idx = 0; idx < static_cast<ptrdiff_t>(n_sub); ++idx) {
                 if (aborted.load(std::memory_order_relaxed)) continue;
                 try {
@@ -1697,15 +1764,29 @@ OrderVerifyResult verify_order_is_lr(
     if (group_polys.empty() || n == 0) { res.is_lr = true; return res; }
     const size_t G = group_polys.size();
 
+    bool is_persistent_ctx = false;
     {
         const PolyCtx* caller_ctx = nullptr;
         for (const auto& gvec : group_polys) {
             if (!gvec.empty()) { caller_ctx = &gvec[0].ctx(); break; }
         }
-        if (caller_ctx == nullptr || caller_ctx != g_lr_memo.persistent_owner_ctx) {
+        {
+            std::lock_guard<std::mutex> lk(g_lr_memo.owner_mu);
+            is_persistent_ctx =
+                (caller_ctx != nullptr &&
+                 g_lr_memo.persistent_owner_ctx != nullptr &&
+                 caller_ctx == g_lr_memo.persistent_owner_ctx.get());
+        }
+        if (!is_persistent_ctx) {
             reset_lr_memos();
         }
     }
+    struct ScopedEphemeralMemoClear {
+        bool active;
+        ~ScopedEphemeralMemoClear() {
+            if (active) g_lr_memo.clear_all();
+        }
+    } ephemeral_memo_guard{!is_persistent_ctx};
     reset_lr_budget(/*for_verify=*/true);
 
     long max_deg = allow_algebraic_letters ? 2L : 1L;

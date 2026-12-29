@@ -171,6 +171,12 @@ FactorTable build(const PolyCtx& ctx,
                   const std::vector<size_t>& order_indices,
                   bool algebraic_letters,
                   const Limits& limits) {
+    // Clear LR memos on entry and unconditionally on exit (including exceptions)
+    // so cached Poly entries never outlive a stack-local caller PolyCtx (RC-2).
+    lr_search::reset_lr_memos();
+    struct ScopedFactorTableMemoClear {
+        ~ScopedFactorTableMemoClear() { lr_search::reset_lr_memos(); }
+    } factor_table_memo_guard;
     FactorTable t;
     long max_deg = algebraic_letters ? 2L : 1L;
     if (const char* env = std::getenv("HF_LR_MAX_DEG");

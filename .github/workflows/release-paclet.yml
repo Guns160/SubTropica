@@ -294,7 +294,7 @@ jobs:
           ( cd mpfr-4.2.1 && ./configure --disable-shared --enable-static --with-pic --with-gmp="$DEPS" --prefix="$DEPS" && make -j"$(nproc)" && make install )
           wget -q https://github.com/flintlib/flint/releases/download/v3.4.0/flint-3.4.0.tar.gz
           tar xf flint-3.4.0.tar.gz
-          ( cd flint-3.4.0 && ./configure --disable-shared --enable-static --with-gmp="$DEPS" --with-mpfr="$DEPS" CFLAGS="-O2 -fPIC -fvisibility=hidden" --prefix="$DEPS" && make -j"$(nproc)" && make install )
+          ( cd flint-3.4.0 && ./configure --disable-shared --enable-static --with-gmp="$DEPS" --with-mpfr="$DEPS" CFLAGS="-O2 -fPIC -fvisibility=hidden -fexceptions" --prefix="$DEPS" && make -j"$(nproc)" && make install )
           echo "PKG_CONFIG_PATH=$DEPS/lib/pkgconfig:${PKG_CONFIG_PATH:-}" >> "$GITHUB_ENV"
           echo "HF_DEPS=$DEPS" >> "$GITHUB_ENV"
 

@@ -596,32 +596,6 @@ std::string emit_regulator_sym_canonical(const hyperflint::RegulatorSym& r) {
     return o.str();
 }
 
-// Persistent PolyCtx pool for find_lr_orders / verify_order_is_lr so repeated
-// faces of the same diagram share an immortal PolyCtx* and reuse warm sharded
-// LrMemo entries safely with zero dangling pointers.
-std::shared_ptr<hyperflint::PolyCtx> get_or_create_lr_poly_ctx(
-    const std::vector<std::string>& all_vars) {
-    static std::mutex mu;
-    static std::unordered_map<std::string, std::shared_ptr<hyperflint::PolyCtx>> pool;
-    std::string key;
-    key.reserve(all_vars.size() * 8);
-    for (const auto& v : all_vars) {
-        key += v;
-        key += '\x1f';
-    }
-    std::lock_guard<std::mutex> lk(mu);
-    auto it = pool.find(key);
-    if (it != pool.end()) return it->second;
-    if (pool.size() >= 16) {
-        // Evict pool only after resetting LR memos so no cached Poly holds a freed ctx.
-        hyperflint::lr_search::reset_lr_memos();
-        pool.clear();
-    }
-    auto ctx_ptr = std::make_shared<hyperflint::PolyCtx>(all_vars);
-    pool.emplace(std::move(key), ctx_ptr);
-    return ctx_ptr;
-}
-
 }  // namespace
 
 // ---------- find_lr_orders ----------
@@ -693,9 +667,8 @@ std::string find_lr_orders(const std::string& body) {
         std::vector<std::string> all_vars = xvars;
         for (const auto& cv : coeff_vars) all_vars.push_back(cv);
 
-        auto ctx_ptr = get_or_create_lr_poly_ctx(all_vars);
+        auto ctx_ptr = hyperflint::lr_search::acquire_persistent_lr_ctx(all_vars);
         hyperflint::PolyCtx& ctx = *ctx_ptr;
-        hyperflint::lr_search::reset_lr_memos_for_ctx(ctx_ptr.get());
         std::vector<size_t> xvar_indices;
         xvar_indices.reserve(xvars.size());
         for (const auto& v : xvars) xvar_indices.push_back(ctx.index_of(v));
@@ -2278,6 +2251,7 @@ std::string hyperflint_sym(const std::string& body) {
             // instead of the silent SIGSEGV this fuse exists to
             // pre-empt.  R1: cleanup FLINT pools like the sibling
             // failure paths.
+            hyperflint::lr_search::reset_lr_memos();
             flint_cleanup_master();
             return budget_exceeded_json_op("hyperflint", e.what());
         } catch (const hyperflint::NarrowCtxTooNarrow&) {
@@ -2289,6 +2263,7 @@ std::string hyperflint_sym(const std::string& body) {
             // setenv MT-unsafety).  R1: cleanup FLINT pools so the
             // failed call doesn't leak per-thread arenas across
             // LibraryLink retries.
+            hyperflint::lr_search::reset_lr_memos();
             flint_cleanup_master();
             std::ostringstream o;
             o << "{\"op\":\"hyperflint\",\"narrow_ctx_insufficient\":true"
@@ -2304,6 +2279,7 @@ std::string hyperflint_sym(const std::string& body) {
             // boundary periods ran out (or was lowered by HF_ZERO_ONE_ATOM_POOL
             // in a test).  A typed, structured verdict; the request is
             // unanswerable in this process, not malformed.
+            hyperflint::lr_search::reset_lr_memos();
             flint_cleanup_master();
             std::ostringstream o;
             o << "{\"op\":\"hyperflint\",\"failed\":true,\"reason\":\""
@@ -2317,6 +2293,7 @@ std::string hyperflint_sym(const std::string& body) {
         } catch (const hyperflint::HyperFLINTDivergentIntegral& e) {
             // R26 R1 -- release FLINT thread-pool arenas on the failure
             // path so subsequent LibraryLink calls don't see leaked RSS.
+            hyperflint::lr_search::reset_lr_memos();
             flint_cleanup_master();
             std::ostringstream o;
             o << "{\"op\":\"hyperflint\",\"divergent\":true"
@@ -2338,6 +2315,7 @@ std::string hyperflint_sym(const std::string& body) {
             // order is the whole diagnosis.  The sibling
             // HyperFLINTDivergentIntegral catch above already binds and
             // reports; this one now matches it.
+            hyperflint::lr_search::reset_lr_memos();
             flint_cleanup_master();  // R26 R1 -- see above.
             std::ostringstream o;
             o << "{\"op\":\"hyperflint\",\"failed\":true"
@@ -2351,9 +2329,11 @@ std::string hyperflint_sym(const std::string& body) {
             return o.str();
         }
     } catch (const std::exception& e) {
+        hyperflint::lr_search::reset_lr_memos();
         flint_cleanup_master();  // R26 R1 -- catch-all failure path.
         return error_json_op("hyperflint", e.what());
     } catch (...) {
+        hyperflint::lr_search::reset_lr_memos();
         flint_cleanup_master();  // R26 R1 -- unknown-exception failure path.
         return error_json_op("hyperflint", "unknown exception");
     }
