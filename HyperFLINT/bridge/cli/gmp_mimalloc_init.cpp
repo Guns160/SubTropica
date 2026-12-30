@@ -179,10 +179,16 @@ extern "C" void hf_init_mimalloc_for_gmp_flint(void) {
     }
 
     mp_set_memory_functions(gmp_alloc, gmp_realloc, gmp_free);
+#if __FLINT_RELEASE >= 30200
     __flint_set_all_memory_functions(
         flint_alloc_mi, flint_calloc_mi,
         flint_realloc_mi, flint_free_mi,
         flint_aligned_alloc_mi, flint_aligned_free_mi);
+#else
+    __flint_set_memory_functions(
+        flint_alloc_mi, flint_calloc_mi,
+        flint_realloc_mi, flint_free_mi);
+#endif
 
     if (HF_FLAG_MI_INIT_VERBOSE) {
         std::fprintf(stderr,

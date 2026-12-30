@@ -65,6 +65,7 @@ endif()
 # -------- Dependencies --------
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(FLINT REQUIRED IMPORTED_TARGET flint)
+find_library(FLINT_LIB NAMES flint HINTS ${FLINT_LIBRARY_DIRS})
 find_library(GMP_LIB NAMES gmp HINTS ${FLINT_LIBRARY_DIRS})
 
 # OpenMP — parallelizes the outer entry loop in integration_step.
@@ -80,6 +81,13 @@ option(HF_OPENMP "Enable OpenMP parallelism" ON)
 # this project").  Preset builds masked this by seeding -DHF_MIMALLOC.  Same
 # variable-ordering class as the v1.2.0 GMP/MPFR_STATIC_ARCHIVE CI bug.
 option(HF_MIMALLOC "Link CLI with mimalloc allocator (tst1/tst2 ~10% win)" ON)
+if(HF_MIMALLOC)
+    find_package(mimalloc 3.3 QUIET)
+    if(NOT mimalloc_FOUND)
+        message(STATUS "mimalloc >= 3.3 not found; disabling HF_MIMALLOC (using system allocator)")
+        set(HF_MIMALLOC OFF)
+    endif()
+endif()
 if(HF_OPENMP)
     find_package(OpenMP COMPONENTS CXX)
     if(NOT OpenMP_CXX_FOUND)
@@ -257,6 +265,9 @@ target_include_directories(hyperflint PUBLIC
 target_include_directories(hyperflint PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/xxhash)
 target_link_libraries(hyperflint PUBLIC PkgConfig::FLINT)
+if(FLINT_LIB)
+    target_link_libraries(hyperflint PUBLIC ${FLINT_LIB})
+endif()
 if(GMP_LIB)
     target_link_libraries(hyperflint PUBLIC ${GMP_LIB})
 endif()
@@ -300,12 +311,20 @@ endif()
 # used to truly have no OMP); today its only difference from
 # `hyperflint` is that OMP symbols are externally resolved rather
 # than baked in via brew's libomp.
-add_library(hyperflint_nomp STATIC ${HF_SOURCES})
+# LibraryLink targets exclude src/bridge/c_abi.cpp: hf_library.cpp defines
+# LibraryLink callbacks with the same extern "C" names under WolframLibrary signatures.
+set(HF_SOURCES_LIBRARYLINK ${HF_SOURCES})
+list(REMOVE_ITEM HF_SOURCES_LIBRARYLINK "src/bridge/c_abi.cpp")
+
+add_library(hyperflint_nomp STATIC ${HF_SOURCES_LIBRARYLINK})
 target_include_directories(hyperflint_nomp PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_include_directories(hyperflint_nomp PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/xxhash)
 target_link_libraries(hyperflint_nomp PUBLIC PkgConfig::FLINT)
+if(FLINT_LIB)
+    target_link_libraries(hyperflint_nomp PUBLIC ${FLINT_LIB})
+endif()
 if(GMP_LIB)
     target_link_libraries(hyperflint_nomp PUBLIC ${GMP_LIB})
 endif()
@@ -369,6 +388,25 @@ set(HF_GMP_STATIC_ARCHIVE  "/opt/homebrew/lib/libgmp.a"
 set(HF_MPFR_STATIC_ARCHIVE "/opt/homebrew/lib/libmpfr.a"
     CACHE FILEPATH "Static libmpfr.a archive (Homebrew default)")
 
+# RC-3: Derive the static FLINT install prefix's include/ directory from
+# HF_FLINT_STATIC_ARCHIVE so static-deps builds compile against the EXACT
+# headers matching libflint.a (prepended ahead of pkg-config FLINT_INCLUDE_DIRS)
+# rather than silently mixing system FLINT headers with a different static
+# archive ABI.
+set(_HF_STATIC_FLINT_INCLUDE_DIRS "")
+if(HF_FLINT_STATIC_ARCHIVE)
+    get_filename_component(_hf_flint_lib_dir "${HF_FLINT_STATIC_ARCHIVE}" DIRECTORY)
+    get_filename_component(_hf_flint_prefix_dir "${_hf_flint_lib_dir}" DIRECTORY)
+    if(EXISTS "${_hf_flint_prefix_dir}/include/flint/flint.h")
+        set(_HF_STATIC_FLINT_INCLUDE_DIRS "${_hf_flint_prefix_dir}/include")
+    elseif(EXISTS "${_hf_flint_lib_dir}/include/flint/flint.h")
+        set(_HF_STATIC_FLINT_INCLUDE_DIRS "${_hf_flint_lib_dir}/include")
+    endif()
+endif()
+if((HF_LIBRARYLINK_STATIC_DEPS OR HF_CLI_STATIC_DEPS) AND _HF_STATIC_FLINT_INCLUDE_DIRS)
+    message(STATUS "Static FLINT headers (prepended ahead of FLINT_INCLUDE_DIRS): ${_HF_STATIC_FLINT_INCLUDE_DIRS}")
+endif()
+
 # -------- Static-deps variant for the CLI (portable distribution) --------
 # When HF_CLI_STATIC_DEPS=ON, build a sibling static library that carries
 # FLINT/GMP/MPFR headers but no transitive shared-library link (same
@@ -384,6 +422,7 @@ if(HF_CLI_STATIC_DEPS)
     add_library(hyperflint_sd STATIC ${HF_SOURCES})
     target_include_directories(hyperflint_sd PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${_HF_STATIC_FLINT_INCLUDE_DIRS}
         ${FLINT_INCLUDE_DIRS})
     target_include_directories(hyperflint_sd PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/xxhash)
@@ -413,9 +452,10 @@ endif()
 # with Mma's bundled libflint.17.dylib in dyld.  See
 # notes/benchmark_1massDB/segfault_diagnosis.md for the root cause.
 if(HF_LIBRARYLINK AND HF_LIBRARYLINK_STATIC_DEPS)
-    add_library(hyperflint_nomp_sd STATIC ${HF_SOURCES})
+    add_library(hyperflint_nomp_sd STATIC ${HF_SOURCES_LIBRARYLINK})
     target_include_directories(hyperflint_nomp_sd PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${_HF_STATIC_FLINT_INCLUDE_DIRS}
         ${FLINT_INCLUDE_DIRS})
     target_include_directories(hyperflint_nomp_sd PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/xxhash)
@@ -1835,7 +1875,12 @@ $InstallationDirectory/SystemFiles/IncludeFiles/C)")
             bridge/librarylink/hf_library.cpp)
         target_include_directories(hyperflint_librarylink PRIVATE
             ${WOLFRAM_LIBRARY_INCLUDE_DIR}
-            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        if(HF_LIBRARYLINK_STATIC_DEPS AND _HF_STATIC_FLINT_INCLUDE_DIRS)
+            target_include_directories(hyperflint_librarylink PRIVATE
+                ${_HF_STATIC_FLINT_INCLUDE_DIRS})
+        endif()
+        target_include_directories(hyperflint_librarylink PRIVATE
             ${FLINT_INCLUDE_DIRS})
         # Must link the no-OpenMP variant (see comments on
         # `hyperflint_nomp` target above) so that brew's libomp does
@@ -1857,6 +1902,13 @@ $InstallationDirectory/SystemFiles/IncludeFiles/C)")
                     "Or pass -DHF_LIBRARYLINK_STATIC_DEPS=OFF to disable "
                     "(reverts to shared FLINT — known to crash Mma kernel "
                     "on heavy fixtures).")
+            endif()
+            if(NOT _HF_STATIC_FLINT_INCLUDE_DIRS)
+                message(WARNING
+                    "HF_LIBRARYLINK_STATIC_DEPS=ON using ${HF_FLINT_STATIC_ARCHIVE}, "
+                    "but no sibling include/flint/flint.h was found; falling back to "
+                    "pkg-config FLINT_INCLUDE_DIRS (${FLINT_INCLUDE_DIRS}). Ensure "
+                    "header and static archive FLINT versions match.")
             endif()
             # Force-load ALL objects from the static archives so the
             # FLINT/GMP/MPFR symbols are embedded in the library instead of
@@ -1958,6 +2010,11 @@ if(TARGET hyperflint_librarylink)
     # before dlopen runs. The test itself does not USE OpenMP — this is
     # only to satisfy the dylib's deferred symbol resolution.
     if(OpenMP_CXX_FOUND)
+        if(UNIX AND NOT APPLE)
+            target_link_options(
+                hyperflint-test-find-lr-orders-strategy-roundtrip-librarylink
+                PRIVATE "-Wl,--no-as-needed")
+        endif()
         target_link_libraries(
             hyperflint-test-find-lr-orders-strategy-roundtrip-librarylink
             PRIVATE OpenMP::OpenMP_CXX)
