@@ -194,7 +194,13 @@ stDefaultBinary[names_List, os_String] := Replace[stFindBinary[names, os],
         FileNameJoin[{"/opt/homebrew/bin", First[names]}], First[names]]];
 
 
-$PolymakeCommand = stDefaultBinary[{"polymake"}];
+$PolymakeCommand = Module[{env = Environment["FEYNALL_POLYMAKE_PATH"], candidates},
+    candidates = {
+        If[StringQ[env] && env =!= "" && (FileExistsQ[env] || StringFreeQ[env, "/" | "\\"]), env, Nothing],
+        FileNameJoin[{$HomeDirectory, ".feynall", "bin", "polymake"}],
+        FileNameJoin[{$HomeDirectory, ".local", "bin", "polymake"}]};
+    FirstCase[candidates, x_String /; x =!= "" && (FileExistsQ[x] || x === env),
+        stDefaultBinary[{"polymake"}]]];
 $GinshCommand    = stDefaultBinary[{"ginsh"}];
 $MapleCommand    = "maple";
 
@@ -291,6 +297,7 @@ $STHyperFlintSearchPaths = {
        the LFS-shipped dist/<arch>/ binary below. *)
     FileNameJoin[{DirectoryName[$InputFileName], "HyperFLINT",
         "build-release", "hyperflint"}],
+    FileNameJoin[{DirectoryName[$InputFileName], "HyperFLINT", "bin", "hyperflint"}],
     (* PACLET: repo-local prebuilt CLI shipped via Git LFS.  Canonical
        path for collaborators on a SubTropica-dev clone who haven't
        run cmake locally: nothing for them to build, just `git lfs
@@ -299,6 +306,13 @@ $STHyperFlintSearchPaths = {
        load, so derive the dir from $InputFileName directly. *)
     FileNameJoin[{DirectoryName[$InputFileName], "HyperFLINT", "dist",
         stHFArchDir[], "hyperflint"}],
+    (* Source-only FeynALL bundle: use the install tree from setup_deps.sh
+       before the user-level symlink, so the CLI, data and dylib stay together. *)
+    With[{root = Environment["FEYNALL_ENGINES_DIR"]},
+        FileNameJoin[{If[StringQ[root] && root =!= "", root,
+            FileNameJoin[{$HomeDirectory, ".feynall", "engines"}]],
+            "subtropica", "feynall-fast", "HyperFLINT", "bin", "hyperflint"}]],
+    FileNameJoin[{$HomeDirectory, ".feynall", "bin", "hyperflint"}],
     (* issue #52 round 2: the maintainer-specific ~/Projects/SubTropica-branchSM
        fallback is gone from the public list (it could silently pick up an
        unrelated tree on a user machine with the same layout); generic
@@ -320,19 +334,11 @@ stHyperFlintAddonDir[] := Quiet@Module[{ps},
     If[ps === {} || ps === $Failed, "",
         First[ps]["Location"]]];
 
-(* Search order: dev source-tree build first (so a local cmake build wins),
-   then the REPO dist/<arch>/ (maintainer-refreshed, version-matched to THIS
-   tree's $SubTropicaVersion), then the HyperFLINT add-on paclet, then the
-   static fallbacks.  v1.2.2 fix: the add-on used to be inserted BETWEEN the
-   dev build and the repo dist (position 2), so on a repo checkout a STALE
-   installed add-on (e.g. 1.2.1) shadowed the fresh repo dist; the dylib
-   version gate then rejected the stale add-on dylib and silently forced the
-   CLI transport.  Paclet-only users are unaffected (entries 1-2 do not
-   exist for them, the add-on still resolves first). *)
+(* Keep local build-release, bin and dist/<arch> ahead of any installed add-on. *)
 stHyperFlintSearchPaths[] := Module[{addon = stHyperFlintAddonDir[]},
     If[addon === "", $STHyperFlintSearchPaths,
         Insert[$STHyperFlintSearchPaths,
-            FileNameJoin[{addon, "dist", stHFArchDir[], "hyperflint"}], 3]]];
+            FileNameJoin[{addon, "dist", stHFArchDir[], "hyperflint"}], 4]]];
 
 (* Mathematica's PacletInstall does NOT preserve the Unix execute bit when it
    extracts a paclet, so the CLI bundled in the HyperFLINT add-on
@@ -366,12 +372,35 @@ stHFEnsureExec[p0_String] := Module[{p = stExpandTilde[p0]},
                     "no hyperflint binary inside; this path cannot work as the CLI"]]]];
     If[p =!= "" && FileExistsQ[p] && !DirectoryQ[p] &&
             ! KeyExistsQ[$stHFExecEnsured, p],
-        Quiet@RunProcess[{"chmod", "+x", p}];
+        If[$OperatingSystem =!= "Windows" &&
+           Quiet[RunProcess[{"test", "-x", p}, "ExitCode"]] === 1,
+            Quiet@RunProcess[{"chmod", "+x", p}]];
         $stHFExecEnsured[p] = True];
     p];
 stHFEnsureExec[x_] := x;  (* non-string (e.g. Automatic / unset) passes through *)
 
-stDiscoverHyperFlint[] := stHFEnsureExec @ SelectFirst[stHyperFlintSearchPaths[], FileExistsQ, ""];
+(* Inspect only the magic bytes, not the entire library as text. Reject LFS
+   pointers and truncated files before chmod or LibraryFunctionLoad. The
+   version and entry-point checks in stHyperFlintTryLoadOne still apply. *)
+stHyperFlintBinaryQ[path_String] := Module[{bytes, magics},
+    If[path === "" || FileType[path] =!= File, Return[False]];
+    bytes = Quiet[Check[BinaryReadList[path, "Byte", 4], {}]];
+    If[!ListQ[bytes] || Length[bytes] =!= 4, Return[False]];
+    magics = {
+      {127, 69, 76, 70},
+      {207, 250, 237, 254},
+      {254, 237, 250, 207},
+      {206, 250, 237, 254},
+      {254, 237, 250, 206},
+      {202, 254, 186, 190},
+      {190, 186, 254, 202},
+      {202, 254, 186, 191},
+      {191, 186, 254, 202}
+    };
+    MemberQ[magics, bytes] || Take[bytes, 2] === {77, 90}
+];
+
+stDiscoverHyperFlint[] := stHFEnsureExec @ SelectFirst[stHyperFlintSearchPaths[], stHyperFlintBinaryQ, ""];
 
 (* Resolve the mzv_reductions.json path.  Searches:
      1. <HF_root>/data/mzv_reductions.json     (build-tree layout: hfRoot 2 levels above binary)
@@ -501,6 +530,7 @@ stHyperFlintLibraryPathCandidates[binPath_String] := Module[
             "build-release", libName}]];
         AppendTo[cands, FileNameJoin[{$SubTropicaInstallDir, "HyperFLINT",
             "build-release", "bundle", libName}]];
+        AppendTo[cands, FileNameJoin[{$SubTropicaInstallDir, "HyperFLINT", "bin", libName}]];
         (* PACLET: prebuilt dist/<arch>/ shipped via Git LFS, used only
            when no local build-release/ exists. *)
         AppendTo[cands, FileNameJoin[{$SubTropicaInstallDir, "HyperFLINT",
@@ -513,7 +543,8 @@ stHyperFlintLibraryPathCandidates[binPath_String] := Module[
     cands];
 
 stResolveHyperFlintLibraryPath[binPath_String] :=
-    SelectFirst[stHyperFlintLibraryPathCandidates[binPath], FileExistsQ, ""];
+    SelectFirst[stHyperFlintLibraryPathCandidates[binPath],
+        stHyperFlintBinaryQ, ""];
 
 $STHyperFlintLibraryPath = stResolveHyperFlintLibraryPath[$STHyperFlintPath];
 
@@ -644,7 +675,7 @@ stHyperFlintTryLoadLibrary[] := Module[{cands, rejected = {}, r, ok = False},
         Prepend[If[StringQ[$STHyperFlintPath],
                 stHyperFlintLibraryPathCandidates[$STHyperFlintPath], {}],
             $STHyperFlintLibraryPath],
-        (StringQ[#] && # =!= "" && FileExistsQ[#]) &];
+        (StringQ[#] && # =!= "" && stHyperFlintBinaryQ[#]) &];
     Do[
         r = stHyperFlintTryLoadOne[c];
         Which[
@@ -938,7 +969,7 @@ $STDependencies = <|
     "getPath" -> Function[$STHyperFlintPath],
     "usedBy" -> {"STIntegrate[\"Integrator\" -> \"HyperFLINT\"]", "STHyperFlint"},
     "installHint" -> "cd <SubTropica>/HyperFLINT && cmake -S . -B build-release && cmake --build build-release -j   (HF_VERSION is derived from the sibling SubTropica.wl automatically)",
-    "configHint" -> "Auto-discovered from the install tree (HyperFLINT/build-release, then dist/<arch>); override: ConfigureSubTropica[HyperFlintPath -> \"/absolute/path/to/hyperflint\"]"
+    "configHint" -> "Auto-discovered from the install tree (HyperFLINT/build-release, bin, then dist/<arch>); override: ConfigureSubTropica[HyperFlintPath -> \"/absolute/path/to/hyperflint\"]"
   |>,
   "HyperLogProcedures" -> <|
     "type" -> "maple-package", "required" -> False,
@@ -1212,6 +1243,69 @@ stUpgradeLegacyDefault[persisted_, detected_, legacy_List] :=
     If[MemberQ[legacy, persisted] && stResolvePath[persisted] === None,
         detected, persisted];
 
+(* Both the load-time probe and the actual Newton computation read polymake
+   rows as data, never as Wolfram expressions. *)
+Clear[STpolyToMath];
+STpolyToMath[text_String, cones_:False] := Module[{rows, signedInteger},
+    rows = DeleteCases[StringTrim /@ StringSplit[text, "\n"], ""];
+    If[cones,
+        If[!AllTrue[rows, StringMatchQ[#, RegularExpression["\\{\\s*[0-9]+(?:\\s+[0-9]+)*\\s*\\}"]] &],
+            Return[$Failed]];
+        rows = StringTake[#, {2, -2}] & /@ rows,
+        If[!AllTrue[rows, StringMatchQ[#, RegularExpression["[-+]?[0-9]+(?:\\s+[-+]?[0-9]+)*"]] &],
+            Return[$Failed]]
+    ];
+    signedInteger[t_] := Switch[StringTake[t, 1],
+        "-", -FromDigits[StringDrop[t, 1]], "+", FromDigits[StringDrop[t, 1]], _, FromDigits[t]];
+    Map[signedInteger, StringSplit /@ rows, {2}]
+];
+
+(* The known unit square has four vertices, four supporting half-spaces
+   and four two-ray cones. Ignore row order and blank lines, not junk. *)
+validPolymakeProbeQ[text_String] := Module[{lines, vertices, facets, cones},
+    lines = DeleteCases[StringTrim /@ StringSplit[text, "\n"], ""];
+    If[Length[lines] =!= 15 || lines[[{1, 6, 11}]] =!= {"VERTICES", "FACETS", "MAXIMAL_CONES"},
+        Return[False]];
+    vertices = STpolyToMath[StringRiffle[lines[[2 ;; 5]], "\n"]];
+    facets = STpolyToMath[StringRiffle[lines[[7 ;; 10]], "\n"]];
+    cones = STpolyToMath[StringRiffle[lines[[12 ;; 15]], "\n"], True];
+    FreeQ[{vertices, facets, cones}, $Failed] &&
+        Sort[vertices] === {{1, 0, 0}, {1, 0, 1}, {1, 1, 0}, {1, 1, 1}} &&
+        Sort[facets] === {{0, 0, 1}, {0, 1, 0}, {1, -1, 0}, {1, 0, -1}} &&
+        AllTrue[cones, Length[#] === 2 && DuplicateFreeQ[#] &] &&
+        DuplicateFreeQ[Sort /@ cones] && Sort[Flatten[cones]] === {0, 0, 1, 1, 2, 2, 3, 3}
+];
+
+polymakeOutputPath[path_String] := StringReplace[path,
+    {"\\" -> "\\\\", "\"" -> "\\\"", "$" -> "\\$", "@" -> "\\@"}];
+
+stFunctionalPolymakeQ[resolved_String] := Module[{dir, script, out, pr, text},
+    dir = Quiet[Check[CreateDirectory[], $Failed]];
+    If[!StringQ[dir], Return[False]];
+    WithCleanup[
+        script = FileNameJoin[{dir, "feynall-polymake-smoke.pl"}];
+        out = FileNameJoin[{dir, "feynall-polymake-smoke.out"}];
+        Export[script,
+            "use application \"polytope\";\nuse application \"fan\";\n" <>
+            "local_var_names<Polynomial>(qw(x_0 x_1));\n" <>
+            "declare $p = newton(new Polynomial('1+x_0+x_1+x_0*x_1'));\n" <>
+            "declare $fn = normal_fan($p);\n" <>
+            "open(FH, '>', \"" <> polymakeOutputPath[out] <> "\") or die $!;\n" <>
+            "print FH \"VERTICES\\n\", $p->VERTICES, \"\\nFACETS\\n\", $p->FACETS, " <>
+            "\"\\nMAXIMAL_CONES\\n\", $fn->MAXIMAL_CONES, \"\\n\";\nclose(FH) or die $!;\n",
+            "Text", CharacterEncoding -> "UTF-8"];
+        pr = Quiet[Check[TimeConstrained[RunProcess[{resolved, "--script", script}], 30, $TimedOut], $Failed]];
+        text = If[AssociationQ[pr] && pr["ExitCode"] === 0 && FileType[out] === File,
+            Quiet[Check[ReadString[out], $Failed]], $Failed];
+        StringQ[text] &&
+        StringContainsQ[text, RegularExpression["VERTICES\\s+[-+]?\\d+"]] &&
+        StringContainsQ[text, RegularExpression["FACETS\\s+[-+]?\\d+"]] &&
+        StringContainsQ[text, RegularExpression["MAXIMAL_CONES\\s+\\{\\s*\\d+"]] &&
+        TrueQ[validPolymakeProbeQ[text]],
+        Quiet[DeleteDirectory[dir, DeleteContents -> True]]
+    ]
+];
+
 (* Run <path> <args> with a 5-s timeout; return the first non-empty line
    of stdout merged with stderr (many tools print version on stderr), or
    one of "?" (timed out) / "" (nothing usable). *)
@@ -1271,8 +1365,10 @@ stTestOneDependency[name_String] := CheckAbort[Module[
       If[resolved === None,
         {"missing", "", If[StringQ[path] && path =!= "" && StringFreeQ[path, "/" | "\\"],
             path <> " not found on PATH", "not found at " <> ToString[path]]},
-        $STDependencies[name, "resolvedPath"] = resolved;
-        Module[{v},
+        If[name === "polymake" && !stFunctionalPolymakeQ[resolved],
+          {"error", "", "polymake functional polytope/fan smoke test failed"},
+          $STDependencies[name, "resolvedPath"] = resolved;
+          Module[{v},
           v = Switch[name,
             "maple", stMapleVersion[resolved],
             "ginsh", stGinshVersion[resolved],
@@ -1379,7 +1475,7 @@ stTestOneDependency[name_String] := CheckAbort[Module[
              binary whose runtime is broken (e.g. missing dylibs) *)
           If[MatchQ[v, {"error", _String}],
             {"error", "", Last[v]},
-            {"ok", v, ""}]]],
+            {"ok", v, ""}]]]],
 
     "make",
       (* GNU make >= 4 is required: macOS /usr/bin/make is 3.81 which has a
@@ -10426,15 +10522,43 @@ Table[rays[[cn]],{cn,cones}]
 (*Ask Polymake to compute STtropicalData*)
 
 
-Clear[STpolyToMath]
-STpolyToMath[""]:={};
-STpolyToMath[stringMat_]:=Module[{temp},
-temp=stringMat//StringReplace[#,{"{"-> "","}"->""}]&;(* for the cones*)
-temp=temp//StringReplace[#,{"\n"-> "},{suffix", " " -> ","}]&;
-temp=temp<>"}";
-temp = temp//StringReplace[#,",{suffix}"-> "}"]&//StringReplace[#,"suffix"-> ""]&;
-ToExpression["{{"<>temp ]
+Clear[stValidTropicalDataQ];
+stValidTropicalDataQ[data_, width_:Automatic] := Module[{n, facets, vertices, cones, hull, matrixQ},
+    If[!ListQ[data] || Length[data] =!= 4, Return[False]];
+    {facets, vertices, cones, hull} = data;
+    matrixQ[m_, allowEmpty_:False] := If[allowEmpty && m === {}, True,
+        MatrixQ[m, IntegerQ] && m =!= {} &&
+        If[width === Automatic, Length[First[m]] >= 2, Length[First[m]] === width]];
+    If[!matrixQ[facets] || !matrixQ[vertices] || !matrixQ[hull, True], Return[False]];
+    n = Length[First[vertices]];
+    If[Length[First[facets]] =!= n || (hull =!= {} && Length[First[hull]] =!= n), Return[False]];
+    ListQ[cones] && cones =!= {} &&
+        AllTrue[cones, ListQ[#] && # =!= {} && DuplicateFreeQ[#] &&
+            AllTrue[#, IntegerQ[#] && 0 <= # < Length[facets] &] &]
 ];
+
+parseTropicalOutput[text_String, width_Integer, legacy_:False] := Module[{raw, fields, matrices, data},
+    raw = StringTrim[text];
+    If[!StringMatchQ[raw, RegularExpression["\\{\\s*\"[^\"]*\"(?:\\s*,\\s*\"[^\"]*\")*\\s*\\}"]],
+        Return[$Failed]];
+    fields = StringCases[raw, RegularExpression["\"([^\"]*)\""] -> "$1"];
+    If[Length[fields] < 4 || (!legacy && Length[fields] =!= 4), Return[$Failed]];
+    matrices = STpolyToMath /@ Drop[fields, -2];
+    data = Join[matrices, {STpolyToMath[fields[[-2]], True], STpolyToMath[Last[fields]]}];
+    If[!stValidTropicalDataQ[data[[{1, 2, -2, -1}]], width] ||
+       !AllTrue[Drop[matrices, 2], MatrixQ[#, IntegerQ] && # =!= {} && Length[First[#]] === width &],
+        Return[$Failed]];
+    data
+];
+
+readTropicalOutput[path_String, exit_, width_Integer, legacy_:False] := Module[{text},
+    If[exit =!= 0 || FileType[path] =!= File, Return[$Failed]];
+    text = Quiet[Check[ReadString[path], $Failed]];
+    If[StringQ[text], parseTropicalOutput[text, width, legacy], $Failed]
+];
+
+tropicalAssociation[data_List] := <|"equations" -> data[[4]], "rays" -> -data[[1, All, 2 ;;]],
+    "facets" -> data[[1]], "vertices" -> data[[2]]|>;
 
 
 Clear[STNewton];STNewton[polyOriginalNames_,varsOriginalNames_,timeConstraint_:3, QuietQ_:True]:=
@@ -10490,160 +10614,35 @@ If[Length[varsOriginalNames]>1,
 ]];
 
 
-Clear[STtropicalDataOLD];STtropicalDataOLD[polyOriginalNames_,varsOriginalNames_,timeConstraint_:3, QuietQ_:True]:=Module[
-{
-poly,factors, polyString,vars,varsString,data,transposed,mac2PIDD,matrix,
-vectors,variables,toVector,file,basisRels,fileNameInput,
-fileNameOutput,Polyscript,Poltput,string,mac2ExitStatus,
-currentTime,startTime,timeElapsed,maxTime=timeConstraint,
-abortedQ,messageFunction,permutation,assData,facets,
-rays,cones,refinement,
-polyInd,
-projString,preambleString,dummyDepString
-},
-	(* Same front-door guard as STtropicalData (GitHub issue #51), repeated here
-	   because STNewton calls STtropicalDataOLD directly: a constant or
-	   non-polynomial input would produce unevaluated-Part garbage in the
-	   generated polymake script below. *)
-	If[FreeQ[polyOriginalNames,Alternatives@@varsOriginalNames]||Not[PolynomialQ[polyOriginalNames,varsOriginalNames]],
-		Message[General::stconstpoly,polyOriginalNames,varsOriginalNames];
-		Return[$Failed]
-	];
-	If[stRequireTool["polymake"] === $Failed, Return[$Failed]];
-	(* Ensure the scratch directory exists -- paclet installs no longer ship a
-	   pre-populated mathPolycoms/, so we create it on demand in CWD. *)
-	Quiet @ CreateDirectory["mathPolycoms", CreateIntermediateDirectories -> True];
-	If[QuietQ,messageFunction=noPrint,messageFunction=Print];
-
-	fileNameInput="mathPolycoms/poly.pl";
-	fileNameOutput="mathPolycoms/STtropicalData.txt";
-	Polyscript="mathPolycoms/tropFast.pl";
-	Poltput= "mathPolycoms/Poltput.pl";
-
-	(* Polymake wants variable to be called x_0,x_1,x_2... *)
-	vars=Table["x_"<>ToString[i-1],{i,1,varsOriginalNames//Length}];
-	
-	(* Load polymake applications *)
-	preambleString="use application \"polytope\";\n";
-	
-	(* One-dimensional polynomials are a different class in polymake. To avoid complication, we introduce a dummy variable x_1 *)
-	(* We fix this by adding a dummy dependence, then project the polytope on x_1 = 0 *)
-	(* If we have multiple polynomials depending on different variables, polymake's "newton" will yield polytopes in different spaces *)
-	(* we fix this by adding a dummy dependence *)
-	(* To do: one-dimensional case still doesn't work *)
-	If[Length[vars]===1,
-		varsString="local_var_names<Polynomial>(qw(x_0 x_1));\n";
-		projString="declare $projectQ=1;\n";
-		dummyDepString="+0*x1";
-		,
-		varsString=vars//ToString //StringReplace[#,{"{"-> "local_var_names<Polynomial>(qw(","}"-> "))","\n"-> "",","-> " "}]&;
-		varsString=varsString<>";\n";
-		projString="declare $projectQ=0;\n\n";
-		dummyDepString=StringJoin[Sequence@@Table["+0*"<>ToString[v],{v,vars}]];
-	];
-	
-	(* We build a list of factors as strings *)
-	factors=(polyOriginalNames/.Table[varsOriginalNames[[i]]-> vars[[i]],{i,1,vars//Length}])//Factor;
-	If[Head[factors]===Plus,factors={factors},factors=List@@factors];
-	factors=(#//InputForm//ToString//StringReplace[#,"\""-> ""]&)&/@factors;
-	(* Add dummy dependences*)
-	factors=(#<>dummyDepString)&/@factors;
-		
-	polyString="# Computing the Newton polytope(s)\n\n";
-	(* We compute the first polytope and if necessary the others *)
-	polyInd=1;
-	poly=factors[[polyInd]];
-	(* Declare polynomial, compute its Newton polytope, if necessary project it *)
-	polyString=polyString<>("declare $poly"<>ToString[polyInd]<>" = new Polynomial('"<>poly<>"');\n");
-	polyString=polyString<>("declare $p"<>ToString[polyInd]<>" = newton($poly"<>ToString[polyInd]<>");\n");
-	polyString=polyString<>("$p"<>ToString[polyInd]<>"= projection($p"<>ToString[polyInd]<>", [2], revert=> true) if ($projectQ == 1);\n");
-	polyString=polyString<>("declare $p=$p1;\n\n");
-
-	If[Length[vars]>1,
-		Do[	
-			poly=factors[[polyInd]];
-			(* Declare polynomial, compute its Newton polytope, if necessary project it *)
-			polyString=polyString<>("declare $poly"<>ToString[polyInd]<>" = new Polynomial('"<>poly<>"');\n");
-			polyString=polyString<>("declare $p"<>ToString[polyInd]<>" = newton($poly"<>ToString[polyInd]<>");\n");
-			polyString=polyString<>("$p"<>ToString[polyInd]<>"= projection($p"<>ToString[polyInd]<>", [2], revert=> true) if ($projectQ == 1);\n");
-			polyString=polyString<>("$p=minkowski_sum($p,$p"<>ToString[polyInd]<>");\n\n");
-			,
-			{polyInd,2,factors//Length}
-		];
-	];
-	
-	(* OLD VERSION (fixed file paths, not parallel-safe)
-	(* Joining strings poly.pl *)
-	string=preambleString<>varsString<>projString<>polyString;
-	If[FileExistsQ["mathPolycoms/poly.pl"],DeleteFile["mathPolycoms/poly.pl"]];
-	file=OpenWrite["mathPolycoms/poly.pl"];
-	WriteString[file,string];
-
-	(*Launch Poly and wait a max of time maxTime*)
-	If[FileExistsQ["mathPolycoms/output.pl"],DeleteFile["mathPolycoms/output.pl"]];
-
-	messageFunction["Poly launched, I will wait for at most ", maxTime, " seconds"];
-	startTime= AbsoluteTime[];
-	If[maxTime===\[Infinity],
-	mac2ExitStatus=Run[$PolymakeCommand<>" --script "<>Polyscript];
-	,
-	mac2ExitStatus=Run[$PolymakeCommand<>" --script "<>Polyscript];
-	];
-	Print["polymake exit status:" , mac2ExitStatus];
-	If[Not[FileExistsQ["mathPolycoms/output.pl"]],Print["couldn't find output.pl"]; Return[$Failed]];
-
-	data=STpolyToMath/@ToExpression[ReadString["mathPolycoms/output.pl"]];
-	--- END OLD VERSION *)
-
-	(* NEW VERSION: self-contained polymake script with unique file names to avoid
-	   race conditions when multiple parallel sub-kernels call this function. *)
-	Module[{uid, scriptFile, outputFile, fanString},
-	uid = ToString[$ProcessID] <> "_" <> ToString[Unique["trop"]];
-	scriptFile = FileNameJoin[{Directory[], "mathPolycoms", "tropScript_" <> uid <> ".pl"}];
-	outputFile = FileNameJoin[{Directory[], "mathPolycoms", "output_" <> uid <> ".pl"}];
-
-	fanString =
-		"use application \"fan\";\n" <>
-		"declare $fn = normal_fan($p);\n" <>
-		"declare $fs = $p-> FACETS;\n\n" <>
-		"open(FH, '>', \"" <> outputFile <> "\");\n" <>
-		"print FH '{';\n" <>
-		"print FH '\"';\n" <>
-		"print FH $fs;\n" <>
-		"print FH '\",'; \n" <>
-		"print FH '\"';\n" <>
-		"print FH $p->VERTICES;\n" <>
-		"print FH '\",\"';\n" <>
-		"print FH $fn -> MAXIMAL_CONES;\n" <>
-		"print FH '\",\"';\n" <>
-		"print FH $p->AFFINE_HULL;\n" <>
-		"print FH '\"';\n" <>
-		"print FH '}';\n" <>
-		"close(FH);\n";
-
-	string = preambleString <> varsString <> projString <> polyString <> fanString;
-	If[FileExistsQ[scriptFile], DeleteFile[scriptFile]];
-	If[FileExistsQ[outputFile], DeleteFile[outputFile]];
-	file = OpenWrite[scriptFile];
-	WriteString[file, string];
-	Close[file];
-
-	messageFunction["Poly launched, I will wait for at most ", maxTime, " seconds"];
-	startTime = AbsoluteTime[];
-	mac2ExitStatus = Run[$PolymakeCommand <> " --script " <> scriptFile];
-	Print["polymake exit status:", mac2ExitStatus];
-	Quiet[DeleteFile[scriptFile]];
-	If[Not[FileExistsQ[outputFile]], Print["couldn't find output file"]; Return[$Failed]];
-
-	data = STpolyToMath /@ ToExpression[ReadString[outputFile]];
-	Quiet[DeleteFile[outputFile]];
-	];
-	cones=data[[-2,;;,1,;;]]/.v_/;IntegerQ[v]:> v+1;
-	rays=-data[[1,;;,2;;]];
-	(*vertices are given as a list with no wrapper, so if  add output  have to update the -3 index*)
-	
-	assData=<|"equations"-> data[[-1]],"rays"-> rays,"facets"-> data[[1]],"vertices" -> data[[2]]|>;
-	Return[assData];
+Clear[STtropicalDataOLD];
+STtropicalDataOLD[polyOriginalNames_, varsOriginalNames_, timeConstraint_:3, QuietQ_:True] := Module[
+    {files, exit, data, tag},
+    (* Same front-door guard as STtropicalData (GitHub issue #51), repeated here
+       because STNewton calls STtropicalDataOLD directly: a constant or
+       non-polynomial input would produce unevaluated-Part garbage in the
+       generated polymake script below. *)
+    If[FreeQ[polyOriginalNames, Alternatives @@ varsOriginalNames] ||
+       !PolynomialQ[polyOriginalNames, varsOriginalNames],
+        Message[General::stconstpoly, polyOriginalNames, varsOriginalNames];
+        Return[$Failed]
+    ];
+    If[stRequireTool["polymake"] === $Failed, Return[$Failed]];
+    tag = ToString[$ProcessID] <> "_" <> ToString[Unique["trop"]];
+    files = STtropicalDataBuildScript[polyOriginalNames, varsOriginalNames, tag];
+    WithCleanup[
+        If[!QuietQ, Print["Poly launched, I will wait for at most ", timeConstraint, " seconds"]];
+        exit = Quiet[Check[
+            TimeConstrained[
+                RunProcess[{$PolymakeCommand, "--script", First[files]}, "ExitCode"],
+                If[NumericQ[timeConstraint] && timeConstraint > 0, Max[30, timeConstraint], Infinity],
+                $TimedOut],
+            $Failed]];
+        If[!QuietQ, Print["polymake exit status:", exit]];
+        data = readTropicalOutput[Last[files], exit, Length[varsOriginalNames] + 1];
+        If[ListQ[data], tropicalAssociation[data], $Failed],
+        Quiet[DeleteFile[First[files]]];
+        Quiet[DeleteFile[Last[files]]]
+    ]
 ];
 
 
@@ -10725,7 +10724,7 @@ STtropicalDataBuildScript[polyOriginalNames_, varsOriginalNames_, tag_String] :=
     fanString =
         "declare $fn = normal_fan($p);\n" <>
         "declare $fs = $p-> FACETS;\n\n" <>
-        "open(FH, '>', \"" <> outputFile <> "\");\n" <>
+        "open(FH, '>', \"" <> polymakeOutputPath[outputFile] <> "\") or die $!;\n" <>
         "print FH '{';\n" <>
         "print FH '\"';\n" <>
         "print FH $fs;\n" <>
@@ -10738,7 +10737,7 @@ STtropicalDataBuildScript[polyOriginalNames_, varsOriginalNames_, tag_String] :=
         "print FH $p->AFFINE_HULL;\n" <>
         "print FH '\"';\n" <>
         "print FH '}';\n" <>
-        "close(FH);\n";
+        "close(FH) or die $!;\n";
 
     fullString = preambleString <> varsString <> projString <> polyString <> fanString;
 
@@ -10758,7 +10757,7 @@ STtropicalDataBuildScript[polyOriginalNames_, varsOriginalNames_, tag_String] :=
 Clear[STTropicalDataPrecompute];
 STTropicalDataPrecompute[allIntegrands_, vb_:False] := Module[
     {i, pref, integrand, xvars, coeffs, mons, pols, monpols, polsNoCoeffs,
-     cacheKey, toCompute, scripts, shellCmd, workDir, data, cones, rays, pmAborted},
+     cacheKey, toCompute, scripts, shellCmd, workDir, data, pmAborted, rcFile, rcText, exitCode},
 
     workDir = Directory[];
 
@@ -10793,7 +10792,7 @@ STTropicalDataPrecompute[allIntegrands_, vb_:False] := Module[
         With[{poly = toCompute[[i, 1]], vars = toCompute[[i, 2]],
               ck   = toCompute[[i, 3]], tag  = toCompute[[i, 4]]},
             {sf, of} = STtropicalDataBuildScript[poly, vars, tag];
-            {ck, sf, of}
+            {ck, sf, of, Length[vars] + 1}
         ]
     , {i, Length[toCompute]}];
 
@@ -10809,8 +10808,14 @@ STTropicalDataPrecompute[allIntegrands_, vb_:False] := Module[
         Do[
             With[{batch = scripts[[bStart ;; Min[bStart + maxJobs - 1, nScripts]]]},
                 shellCmd = StringJoin[
-                    Table["\"" <> $PolymakeCommand <> "\" --script \"" <> batch[[j, 2]] <> "\" &\n",
-                          {j, Length[batch]}]
+                    Table[
+                        Module[{pmEsc, sfEsc, rcEsc},
+                            pmEsc = StringReplace[$PolymakeCommand, {"\\" -> "\\\\", "\"" -> "\\\"", "$" -> "\\$", "`" -> "\\`"}];
+                            sfEsc = StringReplace[batch[[j, 2]], {"\\" -> "\\\\", "\"" -> "\\\"", "$" -> "\\$", "`" -> "\\`"}];
+                            rcEsc = StringReplace[batch[[j, 3]] <> ".rc", {"\\" -> "\\\\", "\"" -> "\\\"", "$" -> "\\$", "`" -> "\\`"}];
+                            "( \"" <> pmEsc <> "\" --script \"" <> sfEsc <> "\"; printf '%s' \"$?\" > \"" <> rcEsc <> "\" ) &\n"
+                        ],
+                        {j, Length[batch]}]
                 ] <> "wait\n";
                 $STPolymakeProcess = StartProcess[{"/bin/bash", "-c", shellCmd},
                                                   ProcessDirectory -> workDir];
@@ -10836,20 +10841,19 @@ STTropicalDataPrecompute[allIntegrands_, vb_:False] := Module[
         , {bStart, 1, nScripts, maxJobs}];
     ];
 
-    (* step 4: parse outputs and populate cache; clean up temp files *)
+    (* step 4: parse outputs and populate cache only on zero exit + valid geometry *)
     Do[
-        {cacheKey, sf, of} = scripts[[i]];
+        {cacheKey, sf, of} = scripts[[i, {1, 2, 3}]];
+        rcFile = of <> ".rc";
+        rcText = If[FileType[rcFile] === File, Quiet[Check[StringTrim[ReadString[rcFile]], ""]], ""];
+        exitCode = If[StringMatchQ[rcText, RegularExpression["[0-9]+"]], FromDigits[rcText], $Failed];
+        data = readTropicalOutput[of, exitCode, scripts[[i, 4]]];
         Quiet[DeleteFile[sf]];
-        If[FileExistsQ[of],
-            data    = STpolyToMath /@ ToExpression[ReadString[of]];
-            Quiet[DeleteFile[of]];
-            cones   = data[[-2, ;;, 1, ;;]] /. v_ /; IntegerQ[v] :> v + 1;
-            rays    = -data[[1, ;;, 2;;]];
-            $STTropicalDataCache[cacheKey] = <|
-                "equations" -> data[[-1]], "rays" -> rays,
-                "facets" -> data[[1]], "vertices" -> data[[2]]|>;
-        ,
-            If[vb, Print["  [OPT] polymake failed for script ", sf]];
+        Quiet[DeleteFile[of]];
+        Quiet[DeleteFile[rcFile]];
+        If[ListQ[data],
+            $STTropicalDataCache[cacheKey] = tropicalAssociation[data],
+            If[vb, Print["  [OPT] polymake failed or returned invalid geometry for script ", sf]];
         ];
     , {i, Length[scripts]}];
 
@@ -10905,16 +10909,9 @@ If[FileExistsQ["mathPolycoms/output.pl"],DeleteFile["mathPolycoms/output.pl"]];
 
 messageFunction["Poly launched, I will wait for at most ", maxTime, " seconds"];
 startTime= AbsoluteTime[];
-If[maxTime===\[Infinity],
-mac2ExitStatus=Run[$PolymakeCommand<>" --script "<>Polyscript ];
-,
-mac2ExitStatus=Run[$PolymakeCommand<>" --script "<>Polyscript];
-];
-If[Not[FileExistsQ["mathPolycoms/output.pl"]],Print["couldn't find output.pl"]; Return[$Failed]];
-(**)
-(*data=ReadString["mathPolycoms/output.pl"];*)
-(**)
-data=STpolyToMath/@ToExpression[ReadString["mathPolycoms/output.pl"]];
+mac2ExitStatus = Quiet[Check[RunProcess[{$PolymakeCommand, "--script", Polyscript}, "ExitCode"], $Failed]];
+data = readTropicalOutput["mathPolycoms/output.pl", mac2ExitStatus, Length[varsOriginalNames] + 1, True];
+If[!ListQ[data], Return[$Failed]];
 cones=data[[-2]]+1;cones=cones//Sort//DeleteDuplicates;(*added twice one-dim cones in polymake*)
 rays=-data[[1,;;,2;;]];
 assData=<|"equations"-> data[[-1]],"rays"-> rays,"facets"-> data[[1]],"vertices" -> data[[2]],
@@ -10967,16 +10964,9 @@ If[FileExistsQ["mathPolycoms/output.pl"],DeleteFile["mathPolycoms/output.pl"]];
 
 messageFunction["Poly launched, I will wait for at most ", maxTime, " seconds"];
 startTime= AbsoluteTime[];
-If[maxTime===\[Infinity],
-mac2ExitStatus=Run[$PolymakeCommand<>" --script "<>Polyscript];
-,
-mac2ExitStatus=Run[ToString[maxTime]<>" "<>$PolymakeCommand<>" --script "<>Polyscript];
-];
-If[Not[FileExistsQ["mathPolycoms/output.pl"]],Print["couldn't find output.pl"]; Return[$Failed]];
-(**)
-(*data=ReadString["mathPolycoms/output.pl"];*)
-(**)
-data=STpolyToMath/@ToExpression[ReadString["mathPolycoms/output.pl"]];
+mac2ExitStatus = Quiet[Check[RunProcess[{$PolymakeCommand, "--script", Polyscript}, "ExitCode"], $Failed]];
+data = readTropicalOutput["mathPolycoms/output.pl", mac2ExitStatus, Length[varsOriginalNames] + 1, True];
+If[!ListQ[data], Return[$Failed]];
 cones=data[[-2,;;,1,;;]]/.v_/;IntegerQ[v]:> v+1;
 rays=-data[[1,;;,2;;]];
 (*vertices are given as a list with no wrapper, so if  add output  have to update the -3 index*)
@@ -11030,16 +11020,9 @@ If[FileExistsQ["mathPolycoms/output.pl"],DeleteFile["mathPolycoms/output.pl"]];
 
 messageFunction["Poly launched, I will wait for at most ", maxTime, " seconds"];
 startTime= AbsoluteTime[];
-If[maxTime===\[Infinity],
-mac2ExitStatus=Run[$PolymakeCommand<>" --script "<>Polyscript];
-,
-mac2ExitStatus=Run[$PolymakeCommand<>" --script "<>Polyscript];
-];
-If[Not[FileExistsQ["mathPolycoms/output.pl"]],Print["couldn't find output.pl"]; Return[$Failed]];
-(**)
-(*data=ReadString["mathPolycoms/output.pl"];*)
-(**)
-data=polyToMath/@ToExpression[ReadString["mathPolycoms/output.pl"]];
+mac2ExitStatus = Quiet[Check[RunProcess[{$PolymakeCommand, "--script", Polyscript}, "ExitCode"], $Failed]];
+data = readTropicalOutput["mathPolycoms/output.pl", mac2ExitStatus, Length[varsOriginalNames] + 1, True];
+If[!ListQ[data], Return[$Failed]];
 cones=data[[-2,;;,;;]]/.v_/;IntegerQ[v]:> v+1;
 rays=-data[[1,;;,2;;]];
 (*vertices are given as a list with no wrapper, so if  add output  have to update the -3 index*)
@@ -14861,6 +14844,11 @@ stHFBudgetAdvice[prune_, hasTimeBudgetOpt_:True] := Module[{tb},
         "Set \"ScorePruneFactor\" -> N (a finite integer) to prune the branch-and-bound search, " <> ToLowerCase[StringTake[tb, 1]] <> StringDrop[tb, 1] <> " (default 180 s), or set HF_LR_MAX_OPERAND_TERMS as a fail-fast fuse (an ABORT, not a verdict)."]];
 STFindLROrdersHF::timedout = "HyperFLINT find_lr_orders timed out after `1` s.  That number is the \"TimeConstraint\" option of STFindLROrdersHF (Automatic = no ceiling on the in-process transport; Max[1800, 4 x the engine budget + 300] s on the CLI transport, following \"TimeBudget\" / HF_LR_TIME_BUDGET_S), NOT the engine's own deadline.  The search is discarded; raise \"TimeBudget\" (the ceiling follows it), or pin a known order with IntegrationOrder.";
 
+(* Retained for backward compatibility: isolate in-process HyperFLINT LR search
+   on Apple Silicon 1.2.16 only, where native crashes were observed. *)
+stIsolateHFLRQ[] := $SystemID === "MacOSX-ARM64" && $SubTropicaVersion === "1.2.16";
+STFindLROrdersHF::isolated = "In-process HyperFLINT LR search is disabled on Apple Silicon 1.2.16. Use HyperIntica for order search or enable the separate CLI transport.";
+
 (* issue #52 round 6: resolve the Mathematica-side ceiling of one HF call.
    Automatic => Infinity on the in-process dylib (uninterruptible: a ceiling
    can only discard a returned result), else Max[1800, 4 x budget + 300] s
@@ -15039,11 +15027,12 @@ Module[{coeffVars, req, procResult, resp, bestOrder, score, respStr,
     (* Lazy load if eager autoload failed (e.g., during Get["SubTropica`"]
        the LibraryFunctionLoad didn't fire cleanly). *)
     stHFLibraryEnsureLoaded[];
-    useLibLink = TrueQ[$STHyperFlintUseLibraryLink] &&
+    useLibLink = !stIsolateHFLRQ[] && TrueQ[$STHyperFlintUseLibraryLink] &&
                  Head[$STHFLibFindLROrders] === LibraryFunction;
     If[!useLibLink && !TrueQ[$KernelID > 0] && !stHFProgramAllowedQ[],
-        Message[STFindLROrdersHF::clidisabled, $SubTropicaVersion,
-            $STHyperFlintLibraryPath];
+        If[stIsolateHFLRQ[], Message[STFindLROrdersHF::isolated],
+            Message[STFindLROrdersHF::clidisabled, $SubTropicaVersion,
+                $STHyperFlintLibraryPath]];
         Return[$Failed]];
     If[!useLibLink &&
        (!StringQ[hfBin] || hfBin === "" || !FileExistsQ[hfBin]),
@@ -15051,7 +15040,7 @@ Module[{coeffVars, req, procResult, resp, bestOrder, score, respStr,
         Return[$Failed]];
 
     threads = OptionValue["Threads"];
-    If[threads === Automatic, threads = Max[1, $ProcessorCount - 1]];
+    If[threads === Automatic, threads = If[stIsolateHFLRQ[], 1, Max[1, $ProcessorCount - 1]]];
     timeout = stResolveLRTimeConstraint[OptionValue["TimeConstraint"],
         useLibLink, timeBudgetVal];
 
@@ -16015,11 +16004,12 @@ Module[{coeffVars, req, resp, respStr, procResult, threads, timeout,
         fwd, groupPolysA, xvarsA},
     stHFLibraryEnsureLoaded[];
     scanFn = $STHFLibFindLROrdersScan;
-    useLibLink = TrueQ[$STHyperFlintUseLibraryLink] &&
+    useLibLink = !stIsolateHFLRQ[] && TrueQ[$STHyperFlintUseLibraryLink] &&
                  Head[scanFn] === LibraryFunction;
     If[!useLibLink && !TrueQ[$KernelID > 0] && !stHFProgramAllowedQ[],
-        Message[STFindLROrdersHF::clidisabled, $SubTropicaVersion,
-            $STHyperFlintLibraryPath];
+        If[stIsolateHFLRQ[], Message[STFindLROrdersHF::isolated],
+            Message[STFindLROrdersHF::clidisabled, $SubTropicaVersion,
+                $STHyperFlintLibraryPath]];
         Return[$Failed]];
     If[!useLibLink &&
        (!StringQ[hfBin] || hfBin === "" || !FileExistsQ[hfBin]),
@@ -16032,7 +16022,7 @@ Module[{coeffVars, req, resp, respStr, procResult, threads, timeout,
         Return[$Failed]];
 
     threads = OptionValue["Threads"];
-    If[threads === Automatic, threads = Max[1, $ProcessorCount - 1]];
+    If[threads === Automatic, threads = If[stIsolateHFLRQ[], 1, Max[1, $ProcessorCount - 1]]];
     timeout = stResolveLRTimeConstraint[OptionValue["TimeConstraint"],
         useLibLink, $STTimeBudget];  (* issue #52 round 6 *)
     (* INV-HF-SYMBOL-NAMES: alias, strip, and map back (see STFindLROrdersHF). *)
@@ -22046,6 +22036,7 @@ STfindLinearlyReducibleOrdersBruteForce[id_:"NP", OptionsPattern[]] := Module[
    under "FindRoots" -> True, so the HF default composes with the FindRoots
    cascade without downgrade. *)
 stDefaultSymbolicBackend[] := If[TrueQ[$HyperFLINTAvailable], "HyperFLINT", "HyperIntica"];
+stDefaultLRBackend[] := If[stIsolateHFLRQ[], "HyperIntica", stDefaultSymbolicBackend[]];
 
 (* Enumerate all linearly reducible orders *)
 Clear[STLaunchHyperIntica];
@@ -24756,7 +24747,7 @@ Options[STEvaluateGraph] = Join[
         "AutoRationalize"         -> False,  (* When True, try the M1/M2/M3 rationalization dispatcher (single/double Cheng-Wu, FKV, Kallen, BoxFKV) before falling through to the normal pipeline.  Off by default because the dispatcher may pick a substitution for cases the normal pipeline already handles correctly, producing a DIFFERENTLY-parameterized (FKV-variable) result.  Users who want unlocks should set this True explicitly. *)
         "MethodLR"                -> "Lungo",  (* "Lungo" (default; discriminant/resultant + global dedup) or "Doppio" (Euler-discriminant chi-filtered Lungo-core, genuine order-independent Landau loci; pure Mathematica; needs scripts/doppiofubini/doppio/ in the dev tree -- Task 8 wiring, validated in task8_inkernel_validation.wl).  Any other value aborts via stValidateMethodLR (STIntegrate::badmlr); "AnTropica" was retired 2026-06-09 (see attic/). *)
         "MethodPolysAndPairs"     -> "Fast",   (* "Fast" (default) = extract polys directly from STtoCoeffMonPols; "Standard" = sum renormalized integrands per eps-order and call STpreparePolysAndPairs *)
-        "LROrderBackend"          :> stDefaultSymbolicBackend[],  (* v1.2.2 dynamic default: "HyperFLINT" (C++ HF find_lr_orders via stDispatchFubini2) when available, else "HyperIntica" (in-process Mma STFasterFubini2).  As of Phase 7-vii HF accepts deg-2 polys under "FindRoots" -> True (no downgrade).  Tie-break-equivalent orders to Mma on 22/26 of a real-face sweep (Phase \[Beta].3 validation); 4/26 pick a different valid LR order but all are mathematically equivalent (Fubini guarantees integration-order independence). *)
+        "LROrderBackend"          :> stDefaultLRBackend[],  (* v1.2.2 dynamic default: "HyperFLINT" (C++ HF find_lr_orders via stDispatchFubini2) when available, else "HyperIntica" (in-process Mma STFasterFubini2).  As of Phase 7-vii HF accepts deg-2 polys under "FindRoots" -> True (no downgrade).  Tie-break-equivalent orders to Mma on 22/26 of a real-face sweep (Phase \[Beta].3 validation); 4/26 pick a different valid LR order but all are mathematically equivalent (Fubini guarantees integration-order independence). *)
         "ScoreProgress"           -> False,  (* When True, print per-gauge LR status and wall time as each (sub)kernel finishes *)
         "CheckDivergences"        -> Automatic,  (* DP.2 (2026-06-03): boundary-divergence checking in the integrator backends (HyperIntica / HyperInt / HyperFLINT).  Automatic = False for this diagram form (tropical geometry guarantees face-level finiteness); True/False explicit override.  Raw-integrand forms (STEvaluateEulerIntegral, STIntegrate[integrand, ...]) resolve Automatic -> True instead. *)
         "ExternalLegs"            -> Automatic  (* Propagator-form (Form-2) input only; forwarded to STSymanzik.  Automatic = infer the external-leg count n from the distinct p[i] visible in the propagators (+1 via momentum conservation), raised to the largest M[i] index in "Substitutions" with a message.  Explicit integer declares n outright -- required when legs attach in combinations (e.g. only p[1]+p[2] appears), where inference undercounts n and the on-shell conditions silently collapse (p1+p2)^2 -> 0 (vacuum-period degeneration; bug found 2026-06-05). *)
@@ -26951,7 +26942,7 @@ Options[STEvaluateEulerIntegral] = Join[
            tier, so genus-0 conic faces abort (NOLR) even though graph-form
            STIntegrate used HF.  HF is now the default for the bare-integrand path
            too; STIntegrateHF still forces HF explicitly (survives FilterRules). *)
-        "LROrderBackend"         :> stDefaultSymbolicBackend[],
+        "LROrderBackend"         :> stDefaultLRBackend[],
         "ScorePruneFactor"       -> Automatic,
         "TimeBudget"             -> Automatic, (* issue #52 round 3: per-call LR search time budget in seconds; declared here so FilterRules does not strip it on the STIntegrate[integrand, x..] / STIntegrateHF routes (same trap as "ScorePruneFactor" above); read into the Block-scoped $STTimeBudget by the wrapper + pushed to subkernels. *)
         "MemoryBudget"           -> Automatic, (* issue #52 round 4: per-call integration memory fuse in MB (HF_MEM_BUDGET_MB); declared here for the same FilterRules reason; read into the Block-scoped $STMemoryBudget by the wrapper + pushed to subkernels; injected into the CLI child env by stHyperFlintCore (CLI-only by design). *)
@@ -42275,7 +42266,9 @@ With[{stnsLedger = {
   "stWithoutSessionValues", "stHasValueQ", "stSessionValuesQ",
   (* side findings 23, 32, 33 and 36 (2026-12-29) *)
   "stNegativeInDomainQ", "stWarnPhysicalNumbers", "stPythonPowers", "stEvalScriptName", "stContourStopQ", "$stContourStop", "stFreshProblemID", "stPySecDecPropagatorFactor", "stFailOnContour", "stContourMessageQ", "stRememberLetters", "stGenericInvariantsQ", "stShiftToGenericPoint",
-  "stLetterConditions", "stIdenticalLetterConditions"}},
+  "stLetterConditions", "stIdenticalLetterConditions",
+  (* FeynALL portability, validation, and Apple Silicon 1.2.16 isolation helpers *)
+  "stHyperFlintBinaryQ", "stFunctionalPolymakeQ", "stValidTropicalDataQ", "stIsolateHFLRQ", "stDefaultLRBackend"}},
  With[{leaked = Select[
       Names["SubTropica`Private`ST*"] ~Join~ Names["SubTropica`Private`st*"],
       (!MemberQ[stnsLedger, Last[StringSplit[#, "`"]]]
