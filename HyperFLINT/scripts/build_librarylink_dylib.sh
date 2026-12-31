@@ -99,12 +99,13 @@ gate_macos() {
 # against the libomp the Linux Wolfram Engine ships (see PLAN Part B caveats).
 # =============================================================================
 gate_linux() {
-  local so="$1" g1 rc=0
+  local so="$1" g1 g2 rc=0
   g1=$(nm -D --undefined-only "$so" 2>/dev/null | grep -cE 'fmpz|fmpq|\bflint' || true)
+  g2=$(nm -D --undefined-only "$so" 2>/dev/null | grep -c '__kmpc_dispatch_deinit' || true)
   echo "  GATE 1  undefined FLINT (fmpz/fmpq/flint) = ${g1}  (want 0)  $([ "$g1" -eq 0 ] && echo PASS || { echo FAIL; rc=1; })"
+  echo "  GATE 2  __kmpc_dispatch_deinit            = ${g2}  (want 0)  $([ "$g2" -eq 0 ] && echo PASS || { echo FAIL; rc=1; })"
   echo "  REPORT  undefined OpenMP symbols (verify vs Linux Wolfram libomp before trusting):"
   nm -D --undefined-only "$so" 2>/dev/null | grep -iE 'GOMP|kmpc|omp_' | sed 's/^/          /' | head -12 || echo "          (none)"
-  echo "  (Linux FIX-B is NOT yet validated; re-test a smoke STIntegrate on the Linux runner.)"
   return $rc
 }
 

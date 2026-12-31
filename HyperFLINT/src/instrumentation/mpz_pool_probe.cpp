@@ -52,6 +52,7 @@ extern "C" {
 // FLINT 6-arg memory function API (memory_manager.c:242-290). FLINT does not
 // publish these in its installed headers as of 3.4.0, so we forward-declare
 // them here; they are linked from the vendored libflint static archive.
+#if __FLINT_RELEASE >= 30200
 extern "C" {
 void __flint_get_all_memory_functions(
         void * (** alloc_func)(size_t),
@@ -69,6 +70,30 @@ void __flint_set_all_memory_functions(
         void * (* aligned_alloc_func)(size_t, size_t),
         void   (* aligned_free_func)(void *));
 }
+#else
+static inline void __flint_get_all_memory_functions(
+        void * (** alloc_func)(size_t),
+        void * (** calloc_func)(size_t, size_t),
+        void * (** realloc_func)(void *, size_t),
+        void   (** free_func)(void *),
+        void * (** aligned_alloc_func)(size_t, size_t),
+        void   (** aligned_free_func)(void *)) {
+    __flint_get_memory_functions(alloc_func, calloc_func, realloc_func, free_func);
+    if (aligned_alloc_func) *aligned_alloc_func = nullptr;
+    if (aligned_free_func) *aligned_free_func = nullptr;
+}
+static inline void __flint_set_all_memory_functions(
+        void * (* alloc_func)(size_t),
+        void * (* calloc_func)(size_t, size_t),
+        void * (* realloc_func)(void *, size_t),
+        void   (* free_func)(void *),
+        void * (* aligned_alloc_func)(size_t, size_t),
+        void   (* aligned_free_func)(void *)) {
+    (void)aligned_alloc_func;
+    (void)aligned_free_func;
+    __flint_set_memory_functions(alloc_func, calloc_func, realloc_func, free_func);
+}
+#endif
 
 // Weak mimalloc residency probe symbol (REQ-4 fold). Resolves when the CLI
 // binary links mimalloc statically via gmp_mimalloc_init.cpp; resolves to
