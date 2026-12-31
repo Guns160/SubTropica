@@ -78,13 +78,16 @@ LIB_BASENAME="libhyperflint_librarylink.${LIB_EXT}"
 # gate_macos <dylib> : the three Mach-O / Wolfram-libomp gates (hard fail).
 # =============================================================================
 gate_macos() {
-  local dy="$1" g1 g2 g3 rc=0
+  local dy="$1" g1 g2 g3 s1=PASS s2=PASS s3=PASS rc=0
   g1=$(nm -u "$dy" 2>/dev/null | grep -c 'fmpz' || true)
   g2=$(nm -u "$dy" 2>/dev/null | grep -c '___kmpc_dispatch_deinit' || true)
   g3=$(nm -u "$dy" 2>/dev/null | grep -c '___kmpc_fork_call' || true)
-  echo "  GATE 1  undefined FLINT (fmpz)       = ${g1}  (want 0)  $([ "$g1" -eq 0 ] && echo PASS || { echo FAIL; rc=1; })"
-  echo "  GATE 2  ___kmpc_dispatch_deinit      = ${g2}  (want 0)  $([ "$g2" -eq 0 ] && echo PASS || { echo FAIL; rc=1; })"
-  echo "  GATE 3  ___kmpc_fork_call            = ${g3}  (want 1)  $([ "$g3" -eq 1 ] && echo PASS || { echo FAIL; rc=1; })"
+  [ "$g1" -eq 0 ] || { s1=FAIL; rc=1; }
+  [ "$g2" -eq 0 ] || { s2=FAIL; rc=1; }
+  [ "$g3" -eq 1 ] || { s3=FAIL; rc=1; }
+  echo "  GATE 1  undefined FLINT (fmpz)       = ${g1}  (want 0)  ${s1}"
+  echo "  GATE 2  ___kmpc_dispatch_deinit      = ${g2}  (want 0)  ${s2}"
+  echo "  GATE 3  ___kmpc_fork_call            = ${g3}  (want 1)  ${s3}"
   if nm -u "$dy" 2>/dev/null | grep -iqE 'flint|fmpq|mpfr|__gmp'; then
     echo "  WARN: other undefined FLINT/GMP/MPFR symbols present:"; nm -u "$dy" | grep -iE 'flint|fmpq|mpfr|__gmp' | head -5
     rc=1
@@ -99,11 +102,13 @@ gate_macos() {
 # against the libomp the Linux Wolfram Engine ships (see PLAN Part B caveats).
 # =============================================================================
 gate_linux() {
-  local so="$1" g1 g2 rc=0
+  local so="$1" g1 g2 s1=PASS s2=PASS rc=0
   g1=$(nm -D --undefined-only "$so" 2>/dev/null | grep -cE 'fmpz|fmpq|\bflint' || true)
   g2=$(nm -D --undefined-only "$so" 2>/dev/null | grep -c '__kmpc_dispatch_deinit' || true)
-  echo "  GATE 1  undefined FLINT (fmpz/fmpq/flint) = ${g1}  (want 0)  $([ "$g1" -eq 0 ] && echo PASS || { echo FAIL; rc=1; })"
-  echo "  GATE 2  __kmpc_dispatch_deinit            = ${g2}  (want 0)  $([ "$g2" -eq 0 ] && echo PASS || { echo FAIL; rc=1; })"
+  [ "$g1" -eq 0 ] || { s1=FAIL; rc=1; }
+  [ "$g2" -eq 0 ] || { s2=FAIL; rc=1; }
+  echo "  GATE 1  undefined FLINT (fmpz/fmpq/flint) = ${g1}  (want 0)  ${s1}"
+  echo "  GATE 2  __kmpc_dispatch_deinit            = ${g2}  (want 0)  ${s2}"
   echo "  REPORT  undefined OpenMP symbols (verify vs Linux Wolfram libomp before trusting):"
   nm -D --undefined-only "$so" 2>/dev/null | grep -iE 'GOMP|kmpc|omp_' | sed 's/^/          /' | head -12 || echo "          (none)"
   return $rc

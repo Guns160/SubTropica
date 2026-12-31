@@ -1554,7 +1554,11 @@ void check_divergences_pass(const PolyCtx& ctx,
             if (lf_current_forbidden_vars() == nullptr) {
                 forbid_scope.emplace(remaining_var_indices);
             }
+            #ifdef HF_OMP_FULL_SCHEDULES
             #pragma omp for schedule(dynamic, 1)
+            #else
+            #pragma omp for schedule(static, 1)
+            #endif
             for (long ei = 0; ei < n_entries; ++ei) {
                 hf_promote_qos_once();
                 if (::hyperflint::runtime::mem_budget_hit(
